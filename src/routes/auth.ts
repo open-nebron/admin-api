@@ -46,6 +46,7 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
     const data = (await res.json()) as {
       user?: { userId?: string; id?: string; email?: string | null; username?: string; name?: string | null };
       accessToken?: string;
+      zenuxsUserId?: string;
       error?: { message?: string };
       message?: string;
     };
@@ -59,8 +60,27 @@ export const authRoutes: FastifyPluginAsync = async (app) => {
       });
     }
 
-    const userId = String(data.user?.userId || data.user?.id || '');
-    const email = data.user?.email ?? null;
+    let jwtSub = '';
+    let jwtEmail: string | null = null;
+    if (data.accessToken) {
+      try {
+        const parts = data.accessToken.split('.');
+        if (parts.length === 3 && parts[1]) {
+          const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8')) as {
+            sub?: string;
+            userId?: string;
+            email?: string;
+          };
+          jwtSub = String(claims.sub || claims.userId || '');
+          jwtEmail = claims.email ?? null;
+        }
+      } catch {
+        // Ignore malformed token
+      }
+    }
+
+    const userId = String(jwtSub || data.user?.userId || data.user?.id || '');
+    const email = jwtEmail ?? data.user?.email ?? null;
     if (!userId) {
       return reply.status(401).send({
         error: { code: 'invalid_user', message: 'Could not determine authenticated user ID' },
