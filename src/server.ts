@@ -6,6 +6,7 @@ import { connectDbs } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { adminRoutes } from './routes/admin.js';
 import { PLATFORM_CONFIG_REDIS_KEY, compareSemver, mergeWithDefaults } from './platform-config.js';
+import { PLAN_IDS, PREMIUM_PLANS_REDIS_KEY, mergePlanWithDefault } from './premium-plans.js';
 
 async function main() {
   const app = Fastify({ logger: true, trustProxy: true });
@@ -443,6 +444,48 @@ async function main() {
       });
     }
   );
+
+  // Hydrate Redis platform:plans on startup
+  try {
+    const planDocs = await dbsInit.core.collection('premium_plans').find({}).toArray();
+    const byId = new Map<string, any>(planDocs.map((d) => [String(d._id), d]));
+    const hydratedPlans = PLAN_IDS.map((id) => mergePlanWithDefault(id, byId.get(id)?.data));
+    await dbsInit.redis.set(PREMIUM_PLANS_REDIS_KEY, JSON.stringify(hydratedPlans)).catch(() => undefined);
+  } catch {
+    // Non-fatal
+  }
+
+  // Public pricing & perks catalog: GET /public/plans
+  let publicPlansCache: { expiresAt: number; payload: unknown } | null = null;
+  app.get('/public/plans', async (_request, reply) => {
+    if (publicPlansCache && Date.now() < publicPlansCache.expiresAt) {
+      return reply.send(publicPlansCache.payload);
+    }
+    const { core, redis } = await connectDbs();
+    let plans = null;
+    try {
+      const raw = await redis.get(PREMIUM_PLANS_REDIS_KEY);
+      if (raw) {
+        const arr = JSON.parse(raw) as any[];
+        if (Array.isArray(arr) && arr.length > 0) {
+          const map = new Map(arr.map((p) => [p.id, p]));
+          plans = PLAN_IDS.map((id) => mergePlanWithDefault(id, map.get(id)));
+        }
+      }
+    } catch {
+      // fall back to Mongo
+    }
+    if (!plans) {
+      const docs = await core.collection('premium_plans').find({}).toArray();
+      const byId = new Map<string, any>(docs.map((d) => [String(d._id), d]));
+      plans = PLAN_IDS.map((id) => mergePlanWithDefault(id, byId.get(id)?.data));
+    }
+    const payload = {
+      plans: plans.filter((p) => p.enabled).sort((a, b) => a.sortOrder - b.sortOrder),
+    };
+    publicPlansCache = { expiresAt: Date.now() + 10_000, payload };
+    return reply.send(payload);
+  });
 
   await app.register(authRoutes);
   await app.register(adminRoutes);

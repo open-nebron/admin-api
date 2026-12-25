@@ -15,6 +15,16 @@ import {
   platformConfigSchema,
   type PlatformConfigSection,
 } from '../platform-config.js';
+import {
+  DEFAULT_PREMIUM_PLANS,
+  PLAN_IDS,
+  PREMIUM_PLANS_REDIS_KEY,
+  grantSubscriptionSchema,
+  mergePlanWithDefault,
+  updatePremiumPlanSchema,
+  type PlanId,
+  type PremiumPlan,
+} from '../premium-plans.js';
 
 const visibilitySchema = z.object({
   visibility: z.enum(['open', 'public', 'unlisted', 'private']),
@@ -1285,5 +1295,279 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       updatedAt: now.toISOString(),
       updatedBy: actor.username || actor.userId,
     });
+  });
+
+  // Helper to load all 3 plans (Mongo -> defaults) & mirror to Redis
+  async function loadAllPlans(): Promise<{ plans: PremiumPlan[]; updatedAt: string | null }> {
+    const { core, redis } = getDbs();
+    const docs = await core.collection('premium_plans').find({}).toArray();
+    const byId = new Map<string, any>();
+    let latestMs = 0;
+    for (const d of docs) {
+      byId.set(String(d._id), d);
+      if (d.updatedAt instanceof Date && d.updatedAt.getTime() > latestMs) {
+        latestMs = d.updatedAt.getTime();
+      }
+    }
+    const plans = PLAN_IDS.map((id) => mergePlanWithDefault(id, byId.get(id)?.data));
+    await redis.set(PREMIUM_PLANS_REDIS_KEY, JSON.stringify(plans)).catch(() => undefined);
+    return { plans, updatedAt: latestMs > 0 ? new Date(latestMs).toISOString() : null };
+  }
+
+  // GET /admin/plans — Full plans catalog + MRR & subscriber stats
+  app.get('/admin/plans', async (_request, reply) => {
+    const { core } = getDbs();
+    const { plans, updatedAt } = await loadAllPlans();
+    const now = new Date();
+    const activeSubs = await core
+      .collection('user_subscriptions')
+      .find({
+        status: 'active',
+        $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }],
+      })
+      .sort({ updatedAt: -1 })
+      .limit(200)
+      .toArray();
+
+    const planMap = new Map(plans.map((p) => [p.id, p]));
+    let crystelLiteCount = 0;
+    let crystelCount = 0;
+    let mrrInr = 0;
+    let mrrUsd = 0;
+    for (const s of activeSubs) {
+      const p = planMap.get(s.planId);
+      if (s.planId === 'crystel_lite') crystelLiteCount++;
+      if (s.planId === 'crystel') crystelCount++;
+      if (p && s.billingCycle !== 'lifetime') {
+        const monthlyInr = s.billingCycle === 'yearly' ? p.yearlyPriceInr / 12 : p.monthlyPriceInr;
+        const monthlyUsd = s.billingCycle === 'yearly' ? p.yearlyPriceUsd / 12 : p.monthlyPriceUsd;
+        mrrInr += monthlyInr;
+        mrrUsd += monthlyUsd;
+      }
+    }
+
+    const userIds = activeSubs.map((s) => s.userId);
+    const profiles = userIds.length
+      ? await core
+          .collection('profiles')
+          .find({ userId: { $in: userIds } })
+          .project({ userId: 1, username: 1, name: 1, avatarKey: 1, verified: 1 })
+          .toArray()
+      : [];
+    const profileMap = new Map(profiles.map((pr) => [pr.userId, pr]));
+
+    return reply.send({
+      plans,
+      defaults: PLAN_IDS.map((id) => DEFAULT_PREMIUM_PLANS[id]),
+      updatedAt,
+      stats: {
+        crystelLiteCount,
+        crystelCount,
+        totalPaid: crystelLiteCount + crystelCount,
+        mrrInr: Math.round(mrrInr),
+        mrrUsd: Number(mrrUsd.toFixed(2)),
+      },
+      subscribers: activeSubs.map((s) => {
+        const pr = profileMap.get(s.userId);
+        return {
+          userId: s.userId,
+          username: pr?.username || s.userId,
+          name: pr?.name || null,
+          avatarUrl: resolveMediaUrl(pr?.avatarKey),
+          planId: s.planId,
+          billingCycle: s.billingCycle,
+          status: s.status,
+          grantedBy: s.grantedBy || null,
+          note: s.note || '',
+          startedAt: toIso(s.startedAt),
+          expiresAt: toIso(s.expiresAt),
+        };
+      }),
+    });
+  });
+
+  // PUT /admin/plans/:id — Customize Free / Crystel Lite / Crystel
+  app.put<{ Params: { id: string } }>('/admin/plans/:id', async (request, reply) => {
+    const planId = request.params.id as PlanId;
+    if (!PLAN_IDS.includes(planId)) {
+      return reply.status(400).send({ error: { code: 'invalid_plan', message: 'Unknown plan id' } });
+    }
+    const parsed = updatePremiumPlanSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: {
+          code: 'invalid_plan_config',
+          message: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+        },
+      });
+    }
+
+    const { core } = getDbs();
+    const existing = await core.collection('premium_plans').findOne({ _id: planId as any });
+    const prev = mergePlanWithDefault(planId, existing?.data);
+    const next = mergePlanWithDefault(planId, {
+      ...prev,
+      ...parsed.data,
+      limits: {
+        ...prev.limits,
+        ...(parsed.data.limits || {}),
+      },
+    });
+
+    const now = new Date();
+    const actor = request.admin!;
+    await core.collection('premium_plans').updateOne(
+      { _id: planId as any },
+      {
+        $set: {
+          data: next,
+          updatedAt: now,
+          updatedBy: actor.username || actor.userId,
+        },
+      },
+      { upsert: true }
+    );
+
+    const { plans } = await loadAllPlans();
+    await recordAuditLog({
+      actor,
+      action: 'plan.update',
+      targetType: 'premium_plan',
+      targetId: planId,
+      details: { name: next.name, monthlyPriceInr: next.monthlyPriceInr, monthlyPriceUsd: next.monthlyPriceUsd },
+      ip: request.ip,
+    });
+
+    return reply.send({ plan: next, plans, updatedAt: now.toISOString() });
+  });
+
+  // POST /admin/plans/:id/reset — Reset a plan to defaults
+  app.post<{ Params: { id: string } }>('/admin/plans/:id/reset', async (request, reply) => {
+    const planId = request.params.id as PlanId;
+    if (!PLAN_IDS.includes(planId)) {
+      return reply.status(400).send({ error: { code: 'invalid_plan', message: 'Unknown plan id' } });
+    }
+    const { core } = getDbs();
+    const next = DEFAULT_PREMIUM_PLANS[planId];
+    const now = new Date();
+    const actor = request.admin!;
+    await core.collection('premium_plans').updateOne(
+      { _id: planId as any },
+      {
+        $set: {
+          data: next,
+          updatedAt: now,
+          updatedBy: actor.username || actor.userId,
+        },
+      },
+      { upsert: true }
+    );
+
+    const { plans } = await loadAllPlans();
+    await recordAuditLog({
+      actor,
+      action: 'plan.reset',
+      targetType: 'premium_plan',
+      targetId: planId,
+      ip: request.ip,
+    });
+    return reply.send({ plan: next, plans, updatedAt: now.toISOString() });
+  });
+
+  // POST /admin/subscriptions/grant — Grant/upgrade a user to Crystel Lite or Crystel
+  app.post('/admin/subscriptions/grant', async (request, reply) => {
+    const parsed = grantSubscriptionSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: {
+          code: 'invalid_subscription',
+          message: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+        },
+      });
+    }
+
+    const { core, redis } = getDbs();
+    const { userId, planId, billingCycle, durationDays, note } = parsed.data;
+    const profile = await core.collection('profiles').findOne({ userId });
+    if (!profile) {
+      return reply.status(404).send({ error: { code: 'user_not_found', message: 'User not found' } });
+    }
+
+    const now = new Date();
+    let expiresAt: Date | null = null;
+    if (billingCycle === 'monthly') expiresAt = new Date(now.getTime() + 30 * 86_400_000);
+    else if (billingCycle === 'yearly') expiresAt = new Date(now.getTime() + 365 * 86_400_000);
+    else if (billingCycle === 'custom') expiresAt = new Date(now.getTime() + (durationDays || 30) * 86_400_000);
+
+    const actor = request.admin!;
+    await core.collection('user_subscriptions').updateOne(
+      { userId },
+      {
+        $set: {
+          userId,
+          planId,
+          billingCycle,
+          status: 'active',
+          grantedBy: actor.username || actor.userId,
+          note: note || '',
+          startedAt: now,
+          expiresAt,
+          updatedAt: now,
+        },
+      },
+      { upsert: true }
+    );
+
+    await core.collection('profiles').updateOne(
+      { userId },
+      { $set: { premiumPlan: planId, premiumUntil: expiresAt, updatedAt: now } }
+    );
+    await redis
+      .set(
+        `user:plan:${userId}`,
+        JSON.stringify({ planId, expiresAt: expiresAt ? expiresAt.toISOString() : null }),
+        'EX',
+        300
+      )
+      .catch(() => undefined);
+
+    await recordAuditLog({
+      actor,
+      action: 'subscription.grant',
+      targetType: 'user',
+      targetId: userId,
+      details: { planId, billingCycle, expiresAt: expiresAt?.toISOString() || 'lifetime' },
+      ip: request.ip,
+    });
+
+    return reply.send({ ok: true, userId, planId, billingCycle, expiresAt: expiresAt?.toISOString() || null });
+  });
+
+  // POST /admin/subscriptions/:userId/revoke — Revert user back to Free
+  app.post<{ Params: { userId: string } }>('/admin/subscriptions/:userId/revoke', async (request, reply) => {
+    const { userId } = request.params;
+    const { core, redis } = getDbs();
+    const now = new Date();
+    const actor = request.admin!;
+
+    await core.collection('user_subscriptions').updateOne(
+      { userId },
+      { $set: { status: 'revoked', revokedBy: actor.username || actor.userId, revokedAt: now, updatedAt: now } }
+    );
+    await core.collection('profiles').updateOne(
+      { userId },
+      { $set: { premiumPlan: 'free', premiumUntil: null, updatedAt: now } }
+    );
+    await redis.del(`user:plan:${userId}`).catch(() => undefined);
+
+    await recordAuditLog({
+      actor,
+      action: 'subscription.revoke',
+      targetType: 'user',
+      targetId: userId,
+      ip: request.ip,
+    });
+
+    return reply.send({ ok: true, userId, planId: 'free' });
   });
 };
