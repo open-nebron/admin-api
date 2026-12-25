@@ -5,6 +5,16 @@ import { config } from '../config.js';
 import { getDbs } from '../db.js';
 import { recordAuditLog, requireAdmin } from '../auth.js';
 import { buildDateBuckets, escapeRegex, resolveMediaUrl, toCsv, toIso } from '../utils.js';
+import {
+  DEFAULT_PLATFORM_CONFIG,
+  PLATFORM_CONFIG_CHANNEL,
+  PLATFORM_CONFIG_REDIS_KEY,
+  computeConfigDiff,
+  mergeWithDefaults,
+  partialPlatformConfigSchema,
+  platformConfigSchema,
+  type PlatformConfigSection,
+} from '../platform-config.js';
 
 const visibilitySchema = z.object({
   visibility: z.enum(['open', 'public', 'unlisted', 'private']),
@@ -1125,5 +1135,155 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     reply.header('Content-Type', 'text/csv; charset=utf-8');
     reply.header('Content-Disposition', `attachment; filename="nebron-${resource}.csv"`);
     return reply.send(csv);
+  });
+
+  // GET /admin/config — Platform-wide live runtime configuration
+  app.get('/admin/config', async (_request, reply) => {
+    const { core, redis } = getDbs();
+    const doc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+    const config = mergeWithDefaults(doc?.values);
+    // Keep Redis mirror hydrated if missing
+    await redis.set(PLATFORM_CONFIG_REDIS_KEY, JSON.stringify(config)).catch(() => undefined);
+    return reply.send({
+      config,
+      defaults: DEFAULT_PLATFORM_CONFIG,
+      updatedAt: toIso(doc?.updatedAt),
+      updatedBy: doc?.updatedBy || null,
+    });
+  });
+
+  // PATCH /admin/config — Deep-merge, validate, persist to Mongo + Redis, audit log
+  app.patch('/admin/config', async (request, reply) => {
+    const parsed = partialPlatformConfigSchema.safeParse(request.body);
+    if (!parsed.success) {
+      return reply.status(400).send({
+        error: {
+          code: 'invalid_config',
+          message: parsed.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+        },
+      });
+    }
+
+    const { core, redis } = getDbs();
+    const existingDoc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+    const prev = mergeWithDefaults(existingDoc?.values);
+
+    const merged: Record<string, any> = {};
+    for (const section of Object.keys(DEFAULT_PLATFORM_CONFIG) as PlatformConfigSection[]) {
+      merged[section] = {
+        ...prev[section],
+        ...(parsed.data[section] || {}),
+      };
+    }
+
+    const validated = platformConfigSchema.safeParse(merged);
+    if (!validated.success) {
+      return reply.status(400).send({
+        error: {
+          code: 'invalid_config',
+          message: validated.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '),
+        },
+      });
+    }
+
+    const next = validated.data;
+    if (next.reels.minDurationSeconds > next.reels.maxDurationSeconds) {
+      return reply.status(400).send({
+        error: {
+          code: 'invalid_config',
+          message: 'reels.minDurationSeconds cannot exceed reels.maxDurationSeconds',
+        },
+      });
+    }
+
+    const diff = computeConfigDiff(prev, next);
+    const now = new Date();
+    const actor = request.admin!;
+    await core.collection('platform_config').updateOne(
+      { _id: 'global' as any },
+      {
+        $set: {
+          values: next,
+          updatedAt: now,
+          updatedBy: actor.username || actor.userId,
+        },
+      },
+      { upsert: true }
+    );
+
+    const serialized = JSON.stringify(next);
+    await redis.set(PLATFORM_CONFIG_REDIS_KEY, serialized).catch(() => undefined);
+    await redis.publish(PLATFORM_CONFIG_CHANNEL, serialized).catch(() => undefined);
+
+    if (Object.keys(diff).length > 0) {
+      await recordAuditLog({
+        actor: request.admin!,
+        action: 'config.update',
+        targetType: 'platform_config',
+        targetId: 'global',
+        details: { changedKeys: Object.keys(diff), diff },
+        ip: request.ip,
+      });
+    }
+
+    return reply.send({
+      config: next,
+      defaults: DEFAULT_PLATFORM_CONFIG,
+      updatedAt: now.toISOString(),
+      updatedBy: actor.username || actor.userId,
+      changedCount: Object.keys(diff).length,
+    });
+  });
+
+  // POST /admin/config/reset — Reset all or a single section to defaults
+  app.post('/admin/config/reset', async (request, reply) => {
+    const body = (request.body || {}) as { section?: string };
+    const section = body.section as PlatformConfigSection | undefined;
+    if (section && !Object.prototype.hasOwnProperty.call(DEFAULT_PLATFORM_CONFIG, section)) {
+      return reply.status(400).send({
+        error: { code: 'invalid_section', message: `Unknown config section: ${section}` },
+      });
+    }
+
+    const { core, redis } = getDbs();
+    const existingDoc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+    const prev = mergeWithDefaults(existingDoc?.values);
+    const next = section
+      ? { ...prev, [section]: { ...DEFAULT_PLATFORM_CONFIG[section] } }
+      : { ...DEFAULT_PLATFORM_CONFIG };
+
+    const now = new Date();
+    const actor = request.admin!;
+    await core.collection('platform_config').updateOne(
+      { _id: 'global' as any },
+      {
+        $set: {
+          values: next,
+          updatedAt: now,
+          updatedBy: actor.username || actor.userId,
+        },
+      },
+      { upsert: true }
+    );
+
+    const serialized = JSON.stringify(next);
+    await redis.set(PLATFORM_CONFIG_REDIS_KEY, serialized).catch(() => undefined);
+    await redis.publish(PLATFORM_CONFIG_CHANNEL, serialized).catch(() => undefined);
+
+    await recordAuditLog({
+      actor: request.admin!,
+      action: 'config.reset',
+      targetType: 'platform_config',
+      targetId: section || 'global',
+      details: { section: section || 'all' },
+      ip: request.ip,
+    });
+
+    return reply.send({
+      config: next,
+      defaults: DEFAULT_PLATFORM_CONFIG,
+      updatedAt: now.toISOString(),
+      updatedBy: actor.username || actor.userId,
+    });
   });
 };

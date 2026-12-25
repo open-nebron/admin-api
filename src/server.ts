@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { connectDbs } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { adminRoutes } from './routes/admin.js';
+import { PLATFORM_CONFIG_REDIS_KEY, mergeWithDefaults } from './platform-config.js';
 
 async function main() {
   const app = Fastify({ logger: true, trustProxy: true });
@@ -354,6 +355,37 @@ async function main() {
   });
 
   await connectDbs();
+
+  // Hydrate Redis platform:config on startup
+  try {
+    const doc = await dbsInit.core.collection('platform_config').findOne({ _id: 'global' as any });
+    const cfg = mergeWithDefaults(doc?.values);
+    await dbsInit.redis.set(PLATFORM_CONFIG_REDIS_KEY, JSON.stringify(cfg)).catch(() => undefined);
+  } catch {
+    // Non-fatal
+  }
+
+  // Public read-only config subset for web/mobile clients (cached 10s)
+  let publicConfigCache: { expiresAt: number; payload: unknown } | null = null;
+  app.get('/public/config', async (_request, reply) => {
+    if (publicConfigCache && Date.now() < publicConfigCache.expiresAt) {
+      return reply.send(publicConfigCache.payload);
+    }
+    const { core, redis } = await connectDbs();
+    let cfg = null;
+    try {
+      const raw = await redis.get(PLATFORM_CONFIG_REDIS_KEY);
+      if (raw) cfg = mergeWithDefaults(JSON.parse(raw));
+    } catch {
+      // fall back to Mongo
+    }
+    if (!cfg) {
+      const doc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+      cfg = mergeWithDefaults(doc?.values);
+    }
+    publicConfigCache = { expiresAt: Date.now() + 10_000, payload: cfg };
+    return reply.send(cfg);
+  });
 
   await app.register(authRoutes);
   await app.register(adminRoutes);
