@@ -38,6 +38,89 @@ async function fetchLiveVoiceUsers(): Promise<
   }
 }
 
+async function aggregateCountsByFormat(
+  collection: any,
+  dateField: string,
+  since: Date | null,
+  format: string,
+  extraMatch: Record<string, unknown> = {}
+): Promise<Map<string, number>> {
+  const match: Record<string, unknown> = since
+    ? { ...extraMatch, [dateField]: { $gte: since } }
+    : { ...extraMatch };
+  const rows = await collection
+    .aggregate([
+      { $match: match },
+      {
+        $group: {
+          _id: { $dateToString: { format, date: `$${dateField}` } },
+          count: { $sum: 1 },
+        },
+      },
+    ])
+    .toArray()
+    .catch(() => []);
+  const map = new Map<string, number>();
+  for (const r of rows) {
+    if (r?._id) map.set(String(r._id), Number(r.count || 0));
+  }
+  return map;
+}
+
+function buildRangeSpec(range: string): {
+  since: Date | null;
+  format: string;
+  buckets: Array<{ key: string; label: string }>;
+  granularity: string;
+} {
+  const now = new Date();
+  if (range === '1h' || range === '6h' || range === '24h') {
+    const windowMs = range === '1h' ? 3600_000 : range === '6h' ? 6 * 3600_000 : 24 * 3600_000;
+    const since = new Date(now.getTime() - windowMs);
+    const stepMs = range === '1h' ? 5 * 60_000 : range === '6h' ? 30 * 60_000 : 60 * 60_000;
+    const count = Math.round(windowMs / stepMs);
+    const buckets: Array<{ key: string; label: string }> = [];
+    for (let i = count - 1; i >= 0; i--) {
+      const d = new Date(Math.floor((now.getTime() - i * stepMs) / stepMs) * stepMs);
+      const hh = String(d.getUTCHours()).padStart(2, '0');
+      const mm = String(d.getUTCMinutes()).padStart(2, '0');
+      const key =
+        range === '24h'
+          ? `${d.toISOString().slice(0, 10)} ${hh}:00`
+          : `${d.toISOString().slice(0, 10)} ${hh}:${mm}`;
+      buckets.push({ key, label: `${hh}:${mm}` });
+    }
+    return {
+      since,
+      format: range === '24h' ? '%Y-%m-%d %H:00' : '%Y-%m-%d %H:%M',
+      buckets,
+      granularity: range === '24h' ? 'hourly' : 'sub-hourly',
+    };
+  }
+  if (range === '365d' || range === 'all') {
+    const months = range === '365d' ? 12 : 24;
+    const buckets: Array<{ key: string; label: string }> = [];
+    for (let i = months - 1; i >= 0; i--) {
+      const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - i, 1));
+      const key = d.toISOString().slice(0, 7);
+      buckets.push({ key, label: key });
+    }
+    const since =
+      range === '365d'
+        ? new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - 11, 1))
+        : null;
+    return { since, format: '%Y-%m', buckets, granularity: 'monthly' };
+  }
+  const days = range === '7d' ? 7 : range === '90d' ? 90 : 30;
+  const dateBuckets = buildDateBuckets(days);
+  return {
+    since: new Date(Date.now() - days * 86_400_000),
+    format: '%Y-%m-%d',
+    buckets: dateBuckets.map((d) => ({ key: d, label: d.slice(5) })),
+    granularity: 'daily',
+  };
+}
+
 async function aggregateDailyCounts(
   collection: any,
   dateField: string,
@@ -178,10 +261,12 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
     });
   });
 
-  // GET /admin/analytics?range=7d|30d|90d
+  // GET /admin/analytics?range=1h|6h|24h|7d|30d|90d|365d|all
   app.get<{ Querystring: { range?: string } }>('/admin/analytics', async (request, reply) => {
-    const rawRange = request.query?.range || '30d';
-    const days = rawRange === '7d' ? 7 : rawRange === '90d' ? 90 : 30;
+    const allowedRanges = new Set(['1h', '6h', '24h', '7d', '30d', '90d', '365d', 'all']);
+    const rawRange = (request.query?.range || '30d').toLowerCase();
+    const range = allowedRanges.has(rawRange) ? rawRange : '30d';
+    const spec = buildRangeSpec(range);
     const { core, spaces } = getDbs();
 
     const [
@@ -201,10 +286,10 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       totalSpaces,
       openSpaces,
     ] = await Promise.all([
-      aggregateDailyCounts(core.collection('profiles'), 'createdAt', days),
-      aggregateDailyCounts(spaces.collection('spaces'), 'createdAt', days),
-      aggregateDailyCounts(core.collection('posts'), 'createdAt', days, { deleted: false }),
-      aggregateDailyCounts(core.collection('reels'), 'createdAt', days, { deleted: false }),
+      aggregateCountsByFormat(core.collection('profiles'), 'createdAt', spec.since, spec.format),
+      aggregateCountsByFormat(spaces.collection('spaces'), 'createdAt', spec.since, spec.format),
+      aggregateCountsByFormat(core.collection('posts'), 'createdAt', spec.since, spec.format, { deleted: false }),
+      aggregateCountsByFormat(core.collection('reels'), 'createdAt', spec.since, spec.format, { deleted: false }),
       core
         .collection('posts')
         .aggregate([
@@ -262,21 +347,64 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       spaces.collection('spaces').countDocuments({ visibility: 'open' }),
     ]);
 
-    const buckets = buildDateBuckets(days);
-    const series = buckets.map((date) => ({
-      date,
-      label: date.slice(5),
-      users: userGrowth.get(date) || 0,
-      spaces: spaceGrowth.get(date) || 0,
-      posts: postGrowth.get(date) || 0,
-      reels: reelGrowth.get(date) || 0,
-    }));
+    const series =
+      range === '1h' || range === '6h'
+        ? await (async () => {
+            const windowMs = range === '1h' ? 3600_000 : 6 * 3600_000;
+            const stepMs = range === '1h' ? 5 * 60_000 : 30 * 60_000;
+            const nowMs = Date.now();
+            const startMs = nowMs - windowMs;
+            const countBucket = async (col: any, extra: Record<string, unknown> = {}) => {
+              const rows = await col
+                .aggregate([
+                  { $match: { ...extra, createdAt: { $gte: new Date(startMs) } } },
+                  {
+                    $group: {
+                      _id: {
+                        $floor: {
+                          $divide: [{ $subtract: [{ $toLong: '$createdAt' }, startMs] }, stepMs],
+                        },
+                      },
+                      count: { $sum: 1 },
+                    },
+                  },
+                ])
+                .toArray()
+                .catch(() => []);
+              const m = new Map<number, number>();
+              for (const r of rows) m.set(Number(r._id), Number(r.count || 0));
+              return m;
+            };
+            const [uM, sM, pM, rM] = await Promise.all([
+              countBucket(core.collection('profiles')),
+              countBucket(spaces.collection('spaces')),
+              countBucket(core.collection('posts'), { deleted: false }),
+              countBucket(core.collection('reels'), { deleted: false }),
+            ]);
+            return spec.buckets.map((b, idx) => ({
+              date: b.key,
+              label: b.label,
+              users: uM.get(idx) || 0,
+              spaces: sM.get(idx) || 0,
+              posts: pM.get(idx) || 0,
+              reels: rM.get(idx) || 0,
+            }));
+          })()
+        : spec.buckets.map((b) => ({
+            date: b.key,
+            label: b.label,
+            users: userGrowth.get(b.key) || 0,
+            spaces: spaceGrowth.get(b.key) || 0,
+            posts: postGrowth.get(b.key) || 0,
+            reels: reelGrowth.get(b.key) || 0,
+          }));
 
     const pe = postEngagementAgg[0] || {};
     const re = reelEngagementAgg[0] || {};
 
     return reply.send({
-      range: `${days}d`,
+      range,
+      granularity: spec.granularity,
       series,
       engagement: {
         reelViews: Number(re.views || 0),

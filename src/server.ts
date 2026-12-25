@@ -28,13 +28,26 @@ async function main() {
     timestamp: new Date().toISOString(),
   }));
 
-  // Public no-auth status feed backed by Uptime Kuma heartbeats (cached 5s)
-  let statusCache: { expiresAt: number; payload: unknown } | null = null;
-  app.get('/public/status', async (_request, reply) => {
-    if (statusCache && Date.now() < statusCache.expiresAt) {
-      return reply.send(statusCache.payload);
-    }
+  // Public no-auth status feed backed by Uptime Kuma heartbeats + MongoDB all-time archive
+  const RANGE_MS: Record<string, number | null> = {
+    '1h': 60 * 60 * 1000,
+    '6h': 6 * 60 * 60 * 1000,
+    '24h': 24 * 60 * 60 * 1000,
+    '7d': 7 * 24 * 60 * 60 * 1000,
+    '30d': 30 * 24 * 60 * 60 * 1000,
+    '90d': 90 * 24 * 60 * 60 * 1000,
+    '365d': 365 * 24 * 60 * 60 * 1000,
+    all: null,
+  };
+  const statusCacheMap = new Map<string, { expiresAt: number; payload: unknown }>();
+  let lastKumaMeta: {
+    title: string;
+    description: string;
+    icon: string;
+    groups: Array<{ id: number; name: string; monitors: Array<{ id: number; name: string }> }>;
+  } | null = null;
 
+  async function syncUptimeKumaHeartbeats() {
     try {
       const [metaRes, hbRes] = await Promise.all([
         fetch(`${config.uptimeKumaUrl}/api/status-page/default`, {
@@ -44,38 +57,229 @@ async function main() {
           signal: AbortSignal.timeout(4000),
         }),
       ]);
+      if (!metaRes.ok || !hbRes.ok) return;
 
-      if (!metaRes.ok || !hbRes.ok) {
+      const meta = (await metaRes.json()) as {
+        config?: { title?: string; description?: string; icon?: string };
+        publicGroupList?: Array<{
+          id: number;
+          name: string;
+          monitorList?: Array<{ id: number; name: string }>;
+        }>;
+      };
+      const hb = (await hbRes.json()) as {
+        heartbeatList?: Record<string, Array<{ status: number; time: string; ping?: number | null }>>;
+      };
+
+      lastKumaMeta = {
+        title: meta.config?.title || 'Nebron Status',
+        description: meta.config?.description || 'Live operational status and uptime for all Nebron services & apps.',
+        icon: meta.config?.icon || 'https://app.nebron.live/logo-icon.jpg',
+        groups: (meta.publicGroupList || []).map((g) => ({
+          id: g.id,
+          name: g.name,
+          monitors: (g.monitorList || []).map((m) => ({ id: m.id, name: m.name })),
+        })),
+      };
+
+      const { core } = await connectDbs();
+      const col = core.collection('status_heartbeats');
+      const ops: any[] = [];
+      for (const [monitorIdStr, beats] of Object.entries(hb.heartbeatList || {})) {
+        const monitorId = Number(monitorIdStr);
+        if (!Number.isFinite(monitorId)) continue;
+        for (const b of beats || []) {
+          const iso = b.time.includes('T') ? b.time : `${b.time.replace(' ', 'T')}Z`;
+          const at = new Date(iso);
+          if (Number.isNaN(at.getTime())) continue;
+          ops.push({
+            updateOne: {
+              filter: { monitorId, time: b.time },
+              update: {
+                $setOnInsert: {
+                  monitorId,
+                  time: b.time,
+                  at,
+                  status: b.status === 1 ? 1 : 0,
+                  ping: typeof b.ping === 'number' && b.ping >= 0 ? b.ping : 0,
+                },
+              },
+              upsert: true,
+            },
+          });
+        }
+      }
+      if (ops.length > 0) {
+        await col.bulkWrite(ops, { ordered: false }).catch(() => undefined);
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  // Ensure archive index & begin background sync every 30s
+  const dbsInit = await connectDbs();
+  await dbsInit.core
+    .collection('status_heartbeats')
+    .createIndex({ monitorId: 1, at: -1 })
+    .catch(() => undefined);
+  await dbsInit.core
+    .collection('status_heartbeats')
+    .createIndex({ monitorId: 1, time: 1 }, { unique: true })
+    .catch(() => undefined);
+  void syncUptimeKumaHeartbeats();
+  setInterval(() => void syncUptimeKumaHeartbeats(), 30_000).unref();
+
+  app.get<{ Querystring: { range?: string } }>('/public/status', async (request, reply) => {
+    const rawRange = (request.query?.range || '1h').toLowerCase();
+    const range = Object.prototype.hasOwnProperty.call(RANGE_MS, rawRange) ? rawRange : '1h';
+    const cached = statusCacheMap.get(range);
+    if (cached && Date.now() < cached.expiresAt) {
+      return reply.send(cached.payload);
+    }
+
+    try {
+      if (!lastKumaMeta) {
+        await syncUptimeKumaHeartbeats();
+      }
+      if (!lastKumaMeta) {
         return reply.status(502).send({
           error: { code: 'status_unavailable', message: 'Status feed unavailable' },
         });
       }
 
-      const meta = (await metaRes.json()) as {
-        config?: { title?: string; description?: string; icon?: string; footerText?: string };
-        publicGroupList?: Array<{
-          id: number;
-          name: string;
-          monitorList?: Array<{ id: number; name: string; type?: string }>;
-        }>;
-      };
-      const hb = (await hbRes.json()) as {
-        heartbeatList?: Record<string, Array<{ status: number; time: string; msg?: string; ping?: number | null }>>;
-        uptimeList?: Record<string, number>;
-      };
+      const { core } = await connectDbs();
+      const col = core.collection('status_heartbeats');
+      const nowMs = Date.now();
+      const windowMs = RANGE_MS[range];
+      let startMs: number;
+      if (windowMs !== null) {
+        startMs = nowMs - windowMs;
+      } else {
+        const earliest = await col
+          .find({}, { projection: { _id: 0, at: 1 } })
+          .sort({ at: 1 })
+          .limit(1)
+          .toArray();
+        const eAt = earliest[0]?.at;
+        startMs = eAt instanceof Date ? eAt.getTime() : eAt ? new Date(String(eAt)).getTime() : nowMs - 3600_000;
+      }
+      const since = windowMs !== null ? new Date(startMs) : null;
+      const match: Record<string, unknown> = since ? { at: { $gte: since } } : {};
 
-      const hbList = hb.heartbeatList || {};
-      const uptimeMap = hb.uptimeList || {};
+      const MAX_BARS = 48;
+      const spanMs = Math.max(1000, nowMs - startMs);
+      const bucketMs = spanMs / MAX_BARS;
+
+      const [statsRows, latestRows, bucketRows] = await Promise.all([
+        col
+          .aggregate([
+            { $match: match },
+            {
+              $group: {
+                _id: '$monitorId',
+                total: { $sum: 1 },
+                upCount: { $sum: { $cond: [{ $eq: ['$status', 1] }, 1, 0] } },
+                avgPing: { $avg: '$ping' },
+                peakPing: { $max: '$ping' },
+              },
+            },
+          ])
+          .toArray(),
+        col
+          .aggregate([
+            { $sort: { at: -1 } },
+            {
+              $group: {
+                _id: '$monitorId',
+                status: { $first: '$status' },
+                ping: { $first: '$ping' },
+                time: { $first: '$time' },
+              },
+            },
+          ])
+          .toArray(),
+        col
+          .aggregate([
+            { $match: match },
+            {
+              $project: {
+                monitorId: 1,
+                status: 1,
+                ping: 1,
+                time: 1,
+                at: 1,
+                bucket: {
+                  $min: [
+                    MAX_BARS - 1,
+                    {
+                      $max: [
+                        0,
+                        {
+                          $floor: {
+                            $divide: [{ $subtract: [{ $toLong: '$at' }, startMs] }, bucketMs],
+                          },
+                        },
+                      ],
+                    },
+                  ],
+                },
+              },
+            },
+            { $sort: { at: 1 } },
+            {
+              $group: {
+                _id: { monitorId: '$monitorId', bucket: '$bucket' },
+                anyDown: { $max: { $cond: [{ $eq: ['$status', 1] }, 0, 1] } },
+                avgPing: { $avg: '$ping' },
+                time: { $last: '$time' },
+              },
+            },
+            { $sort: { '_id.monitorId': 1, '_id.bucket': 1 } },
+          ])
+          .toArray(),
+      ]);
+
+      const statsMap = new Map<number, { total: number; upCount: number; avgPing: number; peakPing: number }>();
+      for (const s of statsRows) {
+        statsMap.set(Number(s._id), {
+          total: Number(s.total || 0),
+          upCount: Number(s.upCount || 0),
+          avgPing: Math.round(Number(s.avgPing || 0)),
+          peakPing: Math.round(Number(s.peakPing || 0)),
+        });
+      }
+
+      const latestMap = new Map<number, { status: number; ping: number; time: string }>();
+      for (const l of latestRows) {
+        latestMap.set(Number(l._id), {
+          status: Number(l.status) === 1 ? 1 : 0,
+          ping: typeof l.ping === 'number' ? Math.round(l.ping) : 0,
+          time: String(l.time || ''),
+        });
+      }
+
+      const barsMap = new Map<number, Array<{ status: 'up' | 'down'; time: string; ping: number }>>();
+      for (const r of bucketRows) {
+        const mId = Number(r._id?.monitorId);
+        const list = barsMap.get(mId) || [];
+        list.push({
+          status: r.anyDown ? 'down' : 'up',
+          time: String(r.time || ''),
+          ping: Math.round(Number(r.avgPing || 0)),
+        });
+        barsMap.set(mId, list);
+      }
 
       let totalMonitors = 0;
       let upMonitors = 0;
       const allPings: number[] = [];
 
-      const groups = (meta.publicGroupList || []).map((g) => {
-        const monitors = (g.monitorList || []).map((m) => {
+      const groups = lastKumaMeta.groups.map((g) => {
+        const monitors = g.monitors.map((m) => {
           totalMonitors++;
-          const beats = (hbList[String(m.id)] || []).slice(-50);
-          const latest = beats[beats.length - 1];
+          const st = statsMap.get(m.id);
+          const latest = latestMap.get(m.id);
           const status: 'up' | 'down' | 'pending' = !latest
             ? 'pending'
             : latest.status === 1
@@ -83,38 +287,28 @@ async function main() {
             : 'down';
           if (status === 'up') upMonitors++;
 
-          const pings = beats
-            .map((b) => (typeof b.ping === 'number' && b.ping >= 0 ? b.ping : null))
-            .filter((p): p is number => p !== null);
-          const currentPing = latest && typeof latest.ping === 'number' ? latest.ping : pings[pings.length - 1] ?? 0;
-          const avgPing = pings.length ? Math.round(pings.reduce((a, b) => a + b, 0) / pings.length) : 0;
-          const peakPing = pings.length ? Math.max(...pings) : 0;
+          const currentPing = latest ? latest.ping : 0;
+          const avgPing = st ? st.avgPing : currentPing;
+          const peakPing = st ? st.peakPing : currentPing;
           if (currentPing > 0) allPings.push(currentPing);
 
-          const rawUptime24 = uptimeMap[`${m.id}_24`];
-          const uptime24h =
-            typeof rawUptime24 === 'number'
-              ? Number((rawUptime24 * 100).toFixed(2))
-              : beats.length > 0
-              ? Number(((beats.filter((b) => b.status === 1).length / beats.length) * 100).toFixed(2))
+          const uptimePct =
+            st && st.total > 0
+              ? Number(((st.upCount / st.total) * 100).toFixed(2))
               : 100;
 
           return {
             id: m.id,
             name: m.name,
             status,
-            uptime24h,
+            uptime24h: uptimePct,
+            samples: st ? st.total : 0,
             currentPing,
             avgPing,
             peakPing,
-            heartbeats: beats.map((b) => ({
-              status: b.status === 1 ? 'up' : 'down',
-              time: b.time,
-              ping: typeof b.ping === 'number' ? b.ping : 0,
-            })),
+            heartbeats: barsMap.get(m.id) || [],
           };
         });
-
         return { id: g.id, name: g.name, monitors };
       });
 
@@ -137,9 +331,10 @@ async function main() {
         : 100;
 
       const payload = {
-        title: meta.config?.title || 'Nebron Status',
-        description: meta.config?.description || 'Live operational status and uptime for all Nebron services & apps.',
-        icon: meta.config?.icon || 'https://app.nebron.live/logo-icon.jpg',
+        range,
+        title: lastKumaMeta.title,
+        description: lastKumaMeta.description,
+        icon: lastKumaMeta.icon,
         overallStatus,
         overallUptime,
         totalMonitors,
@@ -149,7 +344,7 @@ async function main() {
         groups,
       };
 
-      statusCache = { expiresAt: Date.now() + 5000, payload };
+      statusCacheMap.set(range, { expiresAt: Date.now() + 5000, payload });
       return reply.send(payload);
     } catch {
       return reply.status(502).send({
