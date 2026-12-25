@@ -25,6 +25,7 @@ export const config = {
   recommendationUrl: (process.env.RECOMMENDATION_URL || 'http://recommendation:4006').replace(/\/+$/, ''),
   notificationsUrl: (process.env.NOTIFICATIONS_URL || 'http://notifications:4008').replace(/\/+$/, ''),
   botGatewayUrl: (process.env.BOT_GATEWAY_URL || 'http://bot-gateway:4009').replace(/\/+$/, ''),
+  uptimeKumaUrl: (process.env.UPTIME_KUMA_URL || 'http://uptime-kuma:3001').replace(/\/+$/, ''),
 
   internalToken: process.env.INTERNAL_TOKEN || '',
   r2PublicBaseUrl: (process.env.R2_PUBLIC_BASE_URL || 'https://s3.nebron.live/nebron-media').replace(/\/+$/, ''),
