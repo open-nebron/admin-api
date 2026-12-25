@@ -5,7 +5,7 @@ import { config } from './config.js';
 import { connectDbs } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { adminRoutes } from './routes/admin.js';
-import { PLATFORM_CONFIG_REDIS_KEY, mergeWithDefaults } from './platform-config.js';
+import { PLATFORM_CONFIG_REDIS_KEY, compareSemver, mergeWithDefaults } from './platform-config.js';
 
 async function main() {
   const app = Fastify({ logger: true, trustProxy: true });
@@ -386,6 +386,63 @@ async function main() {
     publicConfigCache = { expiresAt: Date.now() + 10_000, payload: cfg };
     return reply.send(cfg);
   });
+
+  // Public mobile update check: GET /public/app-update?platform=android|ios&version=1.0.0
+  app.get<{ Querystring: { platform?: string; version?: string } }>(
+    '/public/app-update',
+    async (request, reply) => {
+      const platform = request.query?.platform === 'ios' ? 'ios' : 'android';
+      const currentVersion = String(request.query?.version || '0.0.0').trim();
+      const { core, redis } = await connectDbs();
+      let cfg = null;
+      try {
+        const raw = await redis.get(PLATFORM_CONFIG_REDIS_KEY);
+        if (raw) cfg = mergeWithDefaults(JSON.parse(raw));
+      } catch {
+        // fallback to mongo
+      }
+      if (!cfg) {
+        const doc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+        cfg = mergeWithDefaults(doc?.values);
+      }
+
+      const mu = cfg.mobileUpdate;
+      const downloadUrl = platform === 'ios' ? mu.iosDownloadUrl : mu.androidDownloadUrl;
+      let status: 'up_to_date' | 'optional' | 'force' = 'up_to_date';
+
+      if (mu.enabled) {
+        const belowMin = compareSemver(currentVersion, mu.minSupportedVersion) < 0;
+        const belowLatest = compareSemver(currentVersion, mu.latestVersion) < 0;
+        if (belowMin) {
+          status = 'force';
+        } else if (belowLatest && mu.mode === 'force') {
+          status = 'force';
+        } else if (belowLatest && mu.mode === 'optional') {
+          status = 'optional';
+        }
+      }
+
+      return reply.send({
+        platform,
+        currentVersion,
+        status,
+        enabled: mu.enabled,
+        mode: mu.mode,
+        latestVersion: mu.latestVersion,
+        minSupportedVersion: mu.minSupportedVersion,
+        downloadUrl,
+        title: mu.title,
+        message: mu.message,
+        releaseNotes: mu.releaseNotes
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean),
+        forceButtonText: mu.forceButtonText,
+        dismissButtonText: mu.dismissButtonText,
+        allowSkipVersion: mu.allowSkipVersion,
+      });
+    }
+  );
 
   await app.register(authRoutes);
   await app.register(adminRoutes);

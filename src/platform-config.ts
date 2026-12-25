@@ -63,6 +63,20 @@ export const platformConfigSchema = z.object({
     openCommunitiesEnabled: z.boolean(),
     maxBotsPerUser: z.number().int().min(0).max(100),
   }),
+  mobileUpdate: z.object({
+    enabled: z.boolean(),
+    mode: z.enum(['none', 'optional', 'force']),
+    latestVersion: z.string().regex(/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/, 'Use semver like 1.2.0'),
+    minSupportedVersion: z.string().regex(/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/, 'Use semver like 1.0.0'),
+    androidDownloadUrl: z.string().max(600),
+    iosDownloadUrl: z.string().max(600),
+    title: z.string().min(1).max(120),
+    message: z.string().max(600),
+    releaseNotes: z.string().max(2000),
+    forceButtonText: z.string().min(1).max(40),
+    dismissButtonText: z.string().min(1).max(40),
+    allowSkipVersion: z.boolean(),
+  }),
 });
 
 export type PlatformConfig = z.infer<typeof platformConfigSchema>;
@@ -131,6 +145,20 @@ export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
     openCommunitiesEnabled: true,
     maxBotsPerUser: 10,
   },
+  mobileUpdate: {
+    enabled: true,
+    mode: 'none',
+    latestVersion: '1.0.0',
+    minSupportedVersion: '1.0.0',
+    androidDownloadUrl: 'https://drive.zenuxs.in/s/3kiUNwBm7b46NoQ/download',
+    iosDownloadUrl: '',
+    title: 'Update available',
+    message: 'A new version of Nebron is ready with fixes and improvements.',
+    releaseNotes: '',
+    forceButtonText: 'Update now',
+    dismissButtonText: 'Later',
+    allowSkipVersion: true,
+  },
 };
 
 export const PLATFORM_CONFIG_REDIS_KEY = 'platform:config';
@@ -161,8 +189,29 @@ export const partialPlatformConfigSchema = z
     chat: platformConfigSchema.shape.chat.partial().optional(),
     rateLimits: platformConfigSchema.shape.rateLimits.partial().optional(),
     platform: platformConfigSchema.shape.platform.partial().optional(),
+    mobileUpdate: platformConfigSchema.shape.mobileUpdate.partial().optional(),
   })
   .strict();
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (v: string) =>
+    v
+      .trim()
+      .replace(/^v/i, '')
+      .split('-')[0]
+      .split('.')
+      .map((n) => parseInt(n, 10) || 0);
+  const pa = parse(a);
+  const pb = parse(b);
+  const len = Math.max(3, pa.length, pb.length);
+  for (let i = 0; i < len; i++) {
+    const na = pa[i] ?? 0;
+    const nb = pb[i] ?? 0;
+    if (na > nb) return 1;
+    if (na < nb) return -1;
+  }
+  return 0;
+}
 
 export function computeConfigDiff(prev: PlatformConfig, next: PlatformConfig): Record<string, { from: unknown; to: unknown }> {
   const diff: Record<string, { from: unknown; to: unknown }> = {};
