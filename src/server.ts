@@ -5,7 +5,13 @@ import { config } from './config.js';
 import { connectDbs } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { adminRoutes } from './routes/admin.js';
-import { PLATFORM_CONFIG_REDIS_KEY, compareSemver, mergeWithDefaults } from './platform-config.js';
+import {
+  PLATFORM_CONFIG_REDIS_KEY,
+  compareSemver,
+  mergeWithDefaults,
+  resolveDesktopUpdate,
+  type DesktopOs,
+} from './platform-config.js';
 import { PLAN_IDS, PREMIUM_PLANS_REDIS_KEY, mergePlanWithDefault } from './premium-plans.js';
 
 async function main() {
@@ -15,7 +21,12 @@ async function main() {
   await app.register(cors, {
     origin: (origin, cb) => {
       if (!origin) return cb(null, true);
-      if (config.allowedOrigins.includes(origin) || origin.endsWith('.nebron.live')) {
+      if (
+        config.allowedOrigins.includes(origin) ||
+        origin === 'https://nebron.live' ||
+        origin === 'https://www.nebron.live' ||
+        origin.endsWith('.nebron.live')
+      ) {
         return cb(null, true);
       }
       return cb(new Error('CORS not allowed'), false);
@@ -388,11 +399,24 @@ async function main() {
     return reply.send(cfg);
   });
 
-  // Public mobile update check: GET /public/app-update?platform=android|ios&version=1.0.0
+  // Public update check: GET /public/app-update?platform=android|ios|windows|linux|macos&version=1.1.2
   app.get<{ Querystring: { platform?: string; version?: string } }>(
     '/public/app-update',
     async (request, reply) => {
-      const platform = request.query?.platform === 'ios' ? 'ios' : 'android';
+      const rawPlatform = String(request.query?.platform || 'android').trim().toLowerCase();
+      const platformMap: Record<string, 'android' | 'ios' | DesktopOs> = {
+        android: 'android',
+        ios: 'ios',
+        windows: 'windows',
+        win: 'windows',
+        win32: 'windows',
+        linux: 'linux',
+        macos: 'macos',
+        mac: 'macos',
+        darwin: 'macos',
+        osx: 'macos',
+      };
+      const platform = platformMap[rawPlatform] || 'android';
       const currentVersion = String(request.query?.version || '0.0.0').trim();
       const { core, redis } = await connectDbs();
       let cfg = null;
@@ -405,6 +429,44 @@ async function main() {
       if (!cfg) {
         const doc = await core.collection('platform_config').findOne({ _id: 'global' as any });
         cfg = mergeWithDefaults(doc?.values);
+      }
+
+      if (platform === 'windows' || platform === 'linux' || platform === 'macos') {
+        const resolved = resolveDesktopUpdate(cfg, platform);
+        let status: 'up_to_date' | 'optional' | 'force' = 'up_to_date';
+        if (resolved.enabled) {
+          const belowMin = compareSemver(currentVersion, resolved.minSupportedVersion) < 0;
+          const belowLatest = compareSemver(currentVersion, resolved.latestVersion) < 0;
+          if (belowMin) {
+            status = 'force';
+          } else if (belowLatest && resolved.mode === 'force') {
+            status = 'force';
+          } else if (belowLatest && resolved.mode === 'optional') {
+            status = 'optional';
+          }
+        }
+        return reply.send({
+          platform,
+          category: 'desktop',
+          source: resolved.source,
+          currentVersion,
+          status,
+          enabled: resolved.enabled,
+          mode: resolved.mode,
+          latestVersion: resolved.latestVersion,
+          minSupportedVersion: resolved.minSupportedVersion,
+          downloadUrl: resolved.downloadUrl,
+          altDownloadUrl: resolved.altDownloadUrl,
+          rpmDownloadUrl: resolved.rpmDownloadUrl,
+          releasesUrl: resolved.releasesUrl,
+          title: resolved.title,
+          message: resolved.message,
+          releaseNotes: resolved.releaseNotes,
+          forceButtonText: resolved.forceButtonText,
+          dismissButtonText: resolved.dismissButtonText,
+          allowSkipVersion: resolved.allowSkipVersion,
+          checkIntervalMinutes: resolved.checkIntervalMinutes,
+        });
       }
 
       const mu = cfg.mobileUpdate;
@@ -425,6 +487,7 @@ async function main() {
 
       return reply.send({
         platform,
+        category: 'mobile',
         currentVersion,
         status,
         enabled: mu.enabled,
@@ -444,6 +507,94 @@ async function main() {
       });
     }
   );
+
+  // Public downloads manifest for nebron.live/downloads & Zenuxs Hub (cached 15s)
+  let publicDownloadsCache: { expiresAt: number; payload: unknown } | null = null;
+  app.get('/public/downloads', async (_request, reply) => {
+    if (publicDownloadsCache && Date.now() < publicDownloadsCache.expiresAt) {
+      return reply.send(publicDownloadsCache.payload);
+    }
+    const { core, redis } = await connectDbs();
+    let cfg = null;
+    try {
+      const raw = await redis.get(PLATFORM_CONFIG_REDIS_KEY);
+      if (raw) cfg = mergeWithDefaults(JSON.parse(raw));
+    } catch {
+      // fallback to mongo
+    }
+    if (!cfg) {
+      const doc = await core.collection('platform_config').findOne({ _id: 'global' as any });
+      cfg = mergeWithDefaults(doc?.values);
+    }
+
+    const win = resolveDesktopUpdate(cfg, 'windows');
+    const lin = resolveDesktopUpdate(cfg, 'linux');
+    const mac = resolveDesktopUpdate(cfg, 'macos');
+    const mu = cfg.mobileUpdate;
+
+    const payload = {
+      updatedAt: new Date().toISOString(),
+      releasesUrl: cfg.desktopUpdate.releasesUrl,
+      globalDesktopMode: cfg.desktopUpdate.mode,
+      globalDesktopVersion: cfg.desktopUpdate.latestVersion,
+      releaseNotes: cfg.desktopUpdate.releaseNotes
+        .split('\n')
+        .map((line) => line.trim())
+        .filter(Boolean),
+      platforms: {
+        web: {
+          version: 'Always Latest',
+          mode: 'auto',
+          url: 'https://app.nebron.live',
+        },
+        android: {
+          version: mu.latestVersion,
+          minSupportedVersion: mu.minSupportedVersion,
+          mode: mu.enabled ? mu.mode : 'none',
+          downloadUrl: mu.androidDownloadUrl,
+          releaseNotes: mu.releaseNotes
+            .split('\n')
+            .map((line) => line.trim())
+            .filter(Boolean),
+        },
+        ios: {
+          version: mu.latestVersion,
+          minSupportedVersion: mu.minSupportedVersion,
+          mode: mu.enabled ? mu.mode : 'none',
+          downloadUrl: mu.iosDownloadUrl,
+        },
+        windows: {
+          version: win.latestVersion,
+          minSupportedVersion: win.minSupportedVersion,
+          mode: win.enabled ? win.mode : 'none',
+          source: win.source,
+          downloadUrl: win.downloadUrl,
+          altDownloadUrl: win.altDownloadUrl,
+          releaseNotes: win.releaseNotes,
+        },
+        linux: {
+          version: lin.latestVersion,
+          minSupportedVersion: lin.minSupportedVersion,
+          mode: lin.enabled ? lin.mode : 'none',
+          source: lin.source,
+          downloadUrl: lin.downloadUrl,
+          altDownloadUrl: lin.altDownloadUrl,
+          rpmDownloadUrl: lin.rpmDownloadUrl,
+          releaseNotes: lin.releaseNotes,
+        },
+        macos: {
+          version: mac.latestVersion,
+          minSupportedVersion: mac.minSupportedVersion,
+          mode: mac.enabled ? mac.mode : 'none',
+          source: mac.source,
+          downloadUrl: mac.downloadUrl,
+          releaseNotes: mac.releaseNotes,
+        },
+      },
+    };
+    publicDownloadsCache = { expiresAt: Date.now() + 15_000, payload };
+    return reply.send(payload);
+  });
 
   // Hydrate Redis platform:plans on startup
   try {

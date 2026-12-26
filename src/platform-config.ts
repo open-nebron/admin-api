@@ -1,5 +1,22 @@
 import { z } from 'zod';
 
+const semverSchema = z.string().regex(/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/, 'Use semver like 1.2.0');
+
+const desktopPlatformOverrideSchema = z.object({
+  enabled: z.boolean(),
+  overrideGlobal: z.boolean(),
+  mode: z.enum(['none', 'optional', 'force']),
+  latestVersion: semverSchema,
+  minSupportedVersion: semverSchema,
+  downloadUrl: z.string().max(600),
+  altDownloadUrl: z.string().max(600),
+  rpmDownloadUrl: z.string().max(600),
+  title: z.string().min(1).max(120),
+  message: z.string().max(600),
+  releaseNotes: z.string().max(2000),
+  allowSkipVersion: z.boolean(),
+});
+
 export const platformConfigSchema = z.object({
   groups: z.object({
     maxUsersPerGroup: z.number().int().min(2).max(5000),
@@ -66,8 +83,8 @@ export const platformConfigSchema = z.object({
   mobileUpdate: z.object({
     enabled: z.boolean(),
     mode: z.enum(['none', 'optional', 'force']),
-    latestVersion: z.string().regex(/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/, 'Use semver like 1.2.0'),
-    minSupportedVersion: z.string().regex(/^\d+\.\d+\.\d+([-.][0-9A-Za-z.]+)?$/, 'Use semver like 1.0.0'),
+    latestVersion: semverSchema,
+    minSupportedVersion: semverSchema,
     androidDownloadUrl: z.string().max(600),
     iosDownloadUrl: z.string().max(600),
     title: z.string().min(1).max(120),
@@ -77,6 +94,23 @@ export const platformConfigSchema = z.object({
     dismissButtonText: z.string().min(1).max(40),
     allowSkipVersion: z.boolean(),
   }),
+  desktopUpdate: z.object({
+    enabled: z.boolean(),
+    mode: z.enum(['none', 'optional', 'force']),
+    latestVersion: semverSchema,
+    minSupportedVersion: semverSchema,
+    releasesUrl: z.string().max(600),
+    title: z.string().min(1).max(120),
+    message: z.string().max(600),
+    releaseNotes: z.string().max(2000),
+    forceButtonText: z.string().min(1).max(40),
+    dismissButtonText: z.string().min(1).max(40),
+    allowSkipVersion: z.boolean(),
+    checkIntervalMinutes: z.number().int().min(1).max(1440),
+  }),
+  desktopWindows: desktopPlatformOverrideSchema,
+  desktopLinux: desktopPlatformOverrideSchema,
+  desktopMacos: desktopPlatformOverrideSchema,
 });
 
 export type PlatformConfig = z.infer<typeof platformConfigSchema>;
@@ -159,6 +193,62 @@ export const DEFAULT_PLATFORM_CONFIG: PlatformConfig = {
     dismissButtonText: 'Later',
     allowSkipVersion: true,
   },
+  desktopUpdate: {
+    enabled: true,
+    mode: 'optional',
+    latestVersion: '1.1.2',
+    minSupportedVersion: '1.0.0',
+    releasesUrl: 'https://github.com/open-nebron/desktop-app/releases',
+    title: 'Desktop update available',
+    message: 'A newer version of Nebron Desktop is ready with performance fixes and smoother scrolling.',
+    releaseNotes: 'Smoother Linux scrolling & viewport height fixes\nFaster hover and cursor response (disabled heavy desktop blur)\nFixed custom frameless titlebar controls',
+    forceButtonText: 'Update now',
+    dismissButtonText: 'Later',
+    allowSkipVersion: true,
+    checkIntervalMinutes: 15,
+  },
+  desktopWindows: {
+    enabled: true,
+    overrideGlobal: false,
+    mode: 'optional',
+    latestVersion: '1.1.2',
+    minSupportedVersion: '1.0.0',
+    downloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.2/Nebron_1.1.2_x64-setup.exe',
+    altDownloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.2/Nebron_1.1.2_x64_en-US.msi',
+    rpmDownloadUrl: '',
+    title: 'Nebron for Windows update',
+    message: 'A new Windows build is available with stability and titlebar improvements.',
+    releaseNotes: '',
+    allowSkipVersion: true,
+  },
+  desktopLinux: {
+    enabled: true,
+    overrideGlobal: false,
+    mode: 'optional',
+    latestVersion: '1.1.2',
+    minSupportedVersion: '1.0.0',
+    downloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.2/Nebron_1.1.2_amd64.deb',
+    altDownloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.2/Nebron_1.1.2_amd64.AppImage',
+    rpmDownloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.2/Nebron-1.1.2-1.x86_64.rpm',
+    title: 'Nebron for Linux update',
+    message: 'A new Linux build is available with WebKitGTK smoothness and scroll fixes.',
+    releaseNotes: '',
+    allowSkipVersion: true,
+  },
+  desktopMacos: {
+    enabled: true,
+    overrideGlobal: true,
+    mode: 'optional',
+    latestVersion: '1.1.0',
+    minSupportedVersion: '1.0.0',
+    downloadUrl: 'https://github.com/open-nebron/desktop-app/releases/download/v1.1.0/Nebron_1.1.0_universal.dmg',
+    altDownloadUrl: '',
+    rpmDownloadUrl: '',
+    title: 'Nebron for macOS update',
+    message: 'Universal binary for Apple Silicon (M1–M4) & Intel Macs.',
+    releaseNotes: 'Universal arm64 + x64 DMG build',
+    allowSkipVersion: true,
+  },
 };
 
 export const PLATFORM_CONFIG_REDIS_KEY = 'platform:config';
@@ -190,8 +280,43 @@ export const partialPlatformConfigSchema = z
     rateLimits: platformConfigSchema.shape.rateLimits.partial().optional(),
     platform: platformConfigSchema.shape.platform.partial().optional(),
     mobileUpdate: platformConfigSchema.shape.mobileUpdate.partial().optional(),
+    desktopUpdate: platformConfigSchema.shape.desktopUpdate.partial().optional(),
+    desktopWindows: platformConfigSchema.shape.desktopWindows.partial().optional(),
+    desktopLinux: platformConfigSchema.shape.desktopLinux.partial().optional(),
+    desktopMacos: platformConfigSchema.shape.desktopMacos.partial().optional(),
   })
   .strict();
+
+export type DesktopOs = 'windows' | 'linux' | 'macos';
+
+export function resolveDesktopUpdate(cfg: PlatformConfig, os: DesktopOs) {
+  const global = cfg.desktopUpdate;
+  const osCfg =
+    os === 'windows' ? cfg.desktopWindows : os === 'linux' ? cfg.desktopLinux : cfg.desktopMacos;
+  const useOverride = osCfg.overrideGlobal;
+
+  return {
+    enabled: global.enabled && osCfg.enabled,
+    source: useOverride ? ('override' as const) : ('global' as const),
+    mode: useOverride ? osCfg.mode : global.mode,
+    latestVersion: useOverride ? osCfg.latestVersion : global.latestVersion,
+    minSupportedVersion: useOverride ? osCfg.minSupportedVersion : global.minSupportedVersion,
+    downloadUrl: osCfg.downloadUrl,
+    altDownloadUrl: osCfg.altDownloadUrl,
+    rpmDownloadUrl: osCfg.rpmDownloadUrl,
+    releasesUrl: global.releasesUrl,
+    title: useOverride ? osCfg.title : global.title,
+    message: useOverride ? osCfg.message : global.message,
+    releaseNotes: (useOverride && osCfg.releaseNotes.trim() ? osCfg.releaseNotes : global.releaseNotes)
+      .split('\n')
+      .map((line) => line.trim())
+      .filter(Boolean),
+    forceButtonText: global.forceButtonText,
+    dismissButtonText: global.dismissButtonText,
+    allowSkipVersion: useOverride ? osCfg.allowSkipVersion : global.allowSkipVersion,
+    checkIntervalMinutes: global.checkIntervalMinutes,
+  };
+}
 
 export function compareSemver(a: string, b: string): number {
   const parse = (v: string) =>
