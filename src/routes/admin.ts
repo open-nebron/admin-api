@@ -1570,4 +1570,55 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
 
     return reply.send({ ok: true, userId, planId: 'free' });
   });
+
+  // GET /admin/reels-ml — Proxy detailed Reels ML metrics & graphs from recommendation-service
+  app.get<{ Querystring: { days?: string } }>('/admin/reels-ml', async (request, reply) => {
+    const days = Math.min(90, Math.max(7, Number(request.query?.days) || 14));
+    try {
+      const res = await fetch(`${config.recommendationUrl}/admin/reels-ml?days=${days}`, {
+        headers: { 'x-internal-token': config.internalToken },
+        signal: AbortSignal.timeout(8000),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        return reply.status(res.status).send(body);
+      }
+      return reply.send(body);
+    } catch (err) {
+      return reply.status(503).send({
+        error: {
+          code: 'recommendation_unavailable',
+          message: err instanceof Error ? err.message : 'Recommendation service unavailable',
+        },
+      });
+    }
+  });
+
+  // POST /admin/reels-ml/backfill-embeddings — Trigger Xenova embedding backfill
+  app.post('/admin/reels-ml/backfill-embeddings', async (request, reply) => {
+    try {
+      const res = await fetch(`${config.recommendationUrl}/admin/reels-ml/backfill-embeddings`, {
+        method: 'POST',
+        headers: { 'x-internal-token': config.internalToken },
+        signal: AbortSignal.timeout(60000),
+      });
+      const body = await res.json().catch(() => ({}));
+      await recordAuditLog({
+        actor: request.admin!,
+        action: 'reels_ml.backfill_embeddings',
+        targetType: 'ml',
+        targetId: 'reels',
+        details: body as Record<string, unknown>,
+        ip: request.ip,
+      });
+      return reply.status(res.status).send(body);
+    } catch (err) {
+      return reply.status(503).send({
+        error: {
+          code: 'recommendation_unavailable',
+          message: err instanceof Error ? err.message : 'Failed to run embeddings backfill',
+        },
+      });
+    }
+  });
 };
