@@ -252,7 +252,7 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
       auth
         .collection('sessions')
         .find({ userId })
-        .sort({ lastUsedAt: -1, createdAt: -1 })
+        .sort({ lastActiveAt: -1, lastUsedAt: -1, createdAt: -1 })
         .limit(20)
         .toArray()
         .catch(() => []),
@@ -348,7 +348,7 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
         userAgent: s.userAgent ?? null,
         ip: s.ip ?? null,
         createdAt: toIso(s.createdAt),
-        lastUsedAt: toIso(s.lastUsedAt ?? s.updatedAt),
+        lastUsedAt: toIso(s.lastActiveAt ?? s.lastUsedAt ?? s.updatedAt),
         expiresAt: toIso(s.expiresAt),
       })),
       spaces: memberships.map((m) => {
@@ -680,7 +680,14 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
         .collection('sessions')
         .aggregate([
           { $match: { userId: { $in: uids } } },
-          { $group: { _id: '$userId', lastActive: { $max: { $ifNull: ['$lastUsedAt', '$updatedAt'] } } } },
+          {
+            $group: {
+              _id: '$userId',
+              lastActive: {
+                $max: { $ifNull: ['$lastActiveAt', { $ifNull: ['$lastUsedAt', '$updatedAt'] }] },
+              },
+            },
+          },
         ])
         .toArray()
         .catch(() => []);
@@ -1340,4 +1347,484 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
       });
     }
   );
+
+  // 13. CHAT ACTIVITY, DEVICE/OS SHARE % & USER LAST ACTIVE INSIGHTS
+  type PlatformCategoryId = 'desktop_app' | 'desktop_web' | 'mobile_app' | 'mobile_web' | 'api_other';
+  const CATEGORY_LABELS: Record<PlatformCategoryId, string> = {
+    desktop_app: 'Desktop App',
+    desktop_web: 'Desktop Web',
+    mobile_app: 'Mobile App',
+    mobile_web: 'Mobile Web',
+    api_other: 'API / Other',
+  };
+
+  function classifyUserAgent(rawUa?: string | null): {
+    category: PlatformCategoryId;
+    categoryLabel: string;
+    os: string;
+    browser: string;
+    appVersion: string | null;
+  } {
+    const ua = String(rawUa || '').trim();
+    const low = ua.toLowerCase();
+
+    // Parse Nebron desktop app version if present (e.g. nebron-desktop-linux/1.2.0)
+    const verMatch = ua.match(/nebron-desktop-(?:linux|windows|win|macos|mac|darwin)\/([0-9]+\.[0-9]+\.[0-9]+)/i)
+      || ua.match(/nebron(?:native)?\/([0-9]+\.[0-9]+(?:\.[0-9]+)?)/i);
+    const appVersion = verMatch ? verMatch[1] : null;
+
+    // 1. Desktop Native / Electron / Tauri App
+    if (
+      low.includes('nebron-desktop') ||
+      low.includes('electron/') ||
+      low.includes('nebronnative') ||
+      low.includes('tauri')
+    ) {
+      let os = 'Other';
+      if (low.includes('nebronnative')) os = 'Native Rust';
+      else if (low.includes('nebron-desktop-linux') || low.includes('linux') || low.includes('x11')) os = 'Linux';
+      else if (low.includes('nebron-desktop-win') || low.includes('windows') || low.includes('win64')) os = 'Windows';
+      else if (low.includes('nebron-desktop-mac') || low.includes('macintosh') || low.includes('darwin') || low.includes('mac os')) os = 'macOS';
+      return {
+        category: 'desktop_app',
+        categoryLabel: CATEGORY_LABELS.desktop_app,
+        os,
+        browser: low.includes('nebronnative') ? 'Native (eframe)' : low.includes('tauri') ? 'Tauri' : 'Electron',
+        appVersion,
+      };
+    }
+
+    // 2. Mobile Native App (Android OkHttp / iOS CFNetwork / Expo / React Native)
+    if (
+      low.includes('okhttp') ||
+      low.includes('cfnetwork') ||
+      low.includes('expo') ||
+      low.includes('reactnative') ||
+      low.includes('nebron-mobile') ||
+      low.includes('nebronandroid') ||
+      low.includes('nebronios')
+    ) {
+      const os = low.includes('cfnetwork') || low.includes('ios') || low.includes('darwin') || low.includes('nebronios')
+        ? 'iOS'
+        : 'Android';
+      return {
+        category: 'mobile_app',
+        categoryLabel: CATEGORY_LABELS.mobile_app,
+        os,
+        browser: low.includes('okhttp') ? 'OkHttp (App)' : low.includes('cfnetwork') ? 'CFNetwork (App)' : 'Mobile App',
+        appVersion,
+      };
+    }
+
+    // 3. Server / Bot / API clients
+    if (!ua || low === 'node' || low.startsWith('node/') || low.includes('undici') || low.includes('curl/') || low.includes('python-requests') || low.includes('axios/')) {
+      return {
+        category: 'api_other',
+        categoryLabel: CATEGORY_LABELS.api_other,
+        os: 'Server',
+        browser: low.includes('node') || low.includes('undici') ? 'Node.js' : low.includes('curl') ? 'cURL' : low.includes('axios') ? 'Axios' : 'API',
+        appVersion: null,
+      };
+    }
+
+    // 4. Browser detection
+    let browser = 'Other Browser';
+    if (low.includes('opr/') || low.includes('opera')) browser = 'Opera';
+    else if (low.includes('edg/') || low.includes('edga/') || low.includes('edgios/')) browser = 'Edge';
+    else if (low.includes('crios/') || low.includes('chrome/')) browser = 'Chrome';
+    else if (low.includes('fxios/') || low.includes('firefox/')) browser = 'Firefox';
+    else if (low.includes('version/60.5') && low.includes('linux')) browser = 'WebKitGTK';
+    else if (low.includes('safari/')) browser = 'Safari';
+
+    // 5. Mobile Web
+    if (
+      low.includes('iphone') ||
+      low.includes('ipad') ||
+      low.includes('ipod') ||
+      (low.includes('android') && low.includes('mobile'))
+    ) {
+      const os = low.includes('iphone') || low.includes('ipad') || low.includes('ipod') ? 'iOS' : 'Android';
+      return {
+        category: 'mobile_web',
+        categoryLabel: CATEGORY_LABELS.mobile_web,
+        os,
+        browser,
+        appVersion: null,
+      };
+    }
+
+    // 6. Desktop Web
+    let os = 'Other';
+    if (low.includes('windows') || low.includes('win64') || low.includes('wow64')) os = 'Windows';
+    else if (low.includes('linux') || low.includes('x11')) os = 'Linux';
+    else if (low.includes('macintosh') || low.includes('mac os x')) os = 'macOS';
+    else if (low.includes('cros')) os = 'ChromeOS';
+
+    return {
+      category: 'desktop_web',
+      categoryLabel: CATEGORY_LABELS.desktop_web,
+      os,
+      browser,
+      appVersion: null,
+    };
+  }
+
+  function buildShareBucket(
+    entries: Array<{ category: PlatformCategoryId; os: string }>,
+    denominatorOverride?: number
+  ) {
+    const total = denominatorOverride && denominatorOverride > 0 ? denominatorOverride : entries.length;
+    const catMap = new Map<PlatformCategoryId, { count: number; osMap: Map<string, number> }>();
+    for (const e of entries) {
+      let bucket = catMap.get(e.category);
+      if (!bucket) {
+        bucket = { count: 0, osMap: new Map() };
+        catMap.set(e.category, bucket);
+      }
+      bucket.count += 1;
+      bucket.osMap.set(e.os, (bucket.osMap.get(e.os) || 0) + 1);
+    }
+
+    const categories = Array.from(catMap.entries())
+      .map(([id, b]) => ({
+        id,
+        label: CATEGORY_LABELS[id],
+        count: b.count,
+        pct: total > 0 ? Number(((b.count / total) * 100).toFixed(1)) : 0,
+        children: Array.from(b.osMap.entries())
+          .map(([os, c]) => ({
+            os,
+            count: c,
+            pctOfTotal: total > 0 ? Number(((c / total) * 100).toFixed(1)) : 0,
+            pctOfCategory: b.count > 0 ? Number(((c / b.count) * 100).toFixed(1)) : 0,
+          }))
+          .sort((a, b2) => b2.count - a.count),
+      }))
+      .sort((a, b) => b.count - a.count);
+
+    return { total, categories };
+  }
+
+  app.get<{ Querystring: { days?: string } }>('/admin/insights', async (request, reply) => {
+    const days = Math.min(90, Math.max(7, Number(request.query?.days || 30)));
+    const { core, auth, redis } = getDbs();
+
+    const dateKeys: string[] = [];
+    const now = new Date();
+    for (let i = days - 1; i >= 0; i--) {
+      const d = new Date(now.getTime() - i * 86400_000);
+      dateKeys.push(d.toISOString().slice(0, 10));
+    }
+    const sinceDate = new Date(now.getTime() - days * 86400_000);
+
+    const [pdsDocs, profiles, sessions, redisMsgVals] = await Promise.all([
+      core
+        .collection('platform_daily_stats')
+        .find({ date: { $gte: dateKeys[0] } })
+        .sort({ date: 1 })
+        .toArray()
+        .catch(() => []),
+      core
+        .collection('profiles')
+        .find({}, { projection: { userId: 1, username: 1, name: 1, avatarKey: 1, verified: 1, isBanned: 1, createdAt: 1 } })
+        .toArray()
+        .catch(() => []),
+      auth
+        .collection('sessions')
+        .find(
+          {},
+          { projection: { userId: 1, userAgent: 1, createdAt: 1, lastActiveAt: 1, lastUsedAt: 1, updatedAt: 1 } }
+        )
+        .toArray()
+        .catch(() => []),
+      Promise.all(
+        dateKeys.slice(-14).map((dk) =>
+          redis
+            .get(`stats:messages:${dk}`)
+            .then((v) => [dk, Number(v || 0)] as const)
+            .catch(() => [dk, 0] as const)
+        )
+      ),
+    ]);
+
+    const pdsMap = new Map(pdsDocs.map((d) => [String(d.date), d]));
+    const redisMsgMap = new Map(redisMsgVals);
+    const todayKey = now.toISOString().slice(0, 10);
+
+    const chatSeries = dateKeys.map((date) => {
+      const d = pdsMap.get(date);
+      const pdsMsgs = Number(d?.chat?.messagesSent || 0);
+      const redisMsgs = Number(redisMsgMap.get(date) || 0);
+      const messagesSent = Math.max(pdsMsgs, redisMsgs);
+      const dau = Number(d?.users?.dau || 0);
+      const wau = Number(d?.users?.wau || 0);
+      const mau = Number(d?.users?.mau || 0);
+      return {
+        date,
+        label: date.slice(5),
+        messagesSent,
+        conversationsActive: Number(d?.chat?.conversationsActive || 0),
+        callsMade: Number(d?.chat?.callsMade || 0),
+        callMinutes: Number(Number(d?.chat?.callMinutes || 0).toFixed(1)),
+        dau,
+        wau,
+        mau,
+        stickinessPct: mau > 0 ? Math.round((dau / mau) * 100) : 0,
+        msgsPerDau: dau > 0 ? Number((messagesSent / dau).toFixed(1)) : 0,
+      };
+    });
+
+    const activeChatDays = chatSeries.filter((d) => d.messagesSent > 0 || d.dau > 0);
+    const totalMessages = chatSeries.reduce((acc, d) => acc + d.messagesSent, 0);
+    const todayMessages = chatSeries.find((d) => d.date === todayKey)?.messagesSent ?? 0;
+    const totalCalls = chatSeries.reduce((acc, d) => acc + d.callsMade, 0);
+    const totalCallMinutes = Number(chatSeries.reduce((acc, d) => acc + d.callMinutes, 0).toFixed(1));
+    const peakDayObj = chatSeries.reduce((best, cur) => (cur.messagesSent > best.messagesSent ? cur : best), chatSeries[0]);
+    const latestStatsDay = [...chatSeries].reverse().find((d) => d.dau > 0 || d.mau > 0);
+    const avgStickinessPct =
+      activeChatDays.length > 0
+        ? Math.round(activeChatDays.reduce((acc, d) => acc + d.stickinessPct, 0) / activeChatDays.length)
+        : 0;
+
+    // Classify sessions & build per-user activity map + heatmap
+    const sessionEntries: Array<{ category: PlatformCategoryId; os: string }> = [];
+    const browserMap = new Map<string, number>();
+    const versionMap = new Map<string, Set<string>>();
+    const heatmap: number[][] = Array.from({ length: 7 }, () => Array(24).fill(0));
+    const hourTotals = Array(24).fill(0);
+
+    interface UserAgg {
+      lastActiveMs: number;
+      primary: ReturnType<typeof classifyUserAgent>;
+      sessionCount: number;
+      categories: Set<PlatformCategoryId>;
+      categoryOsPairs: Map<string, { category: PlatformCategoryId; os: string }>;
+    }
+    const userAggMap = new Map<string, UserAgg>();
+
+    for (const s of sessions) {
+      const uid = String(s.userId || '');
+      if (!uid) continue;
+      const cls = classifyUserAgent(s.userAgent);
+      sessionEntries.push({ category: cls.category, os: cls.os });
+      browserMap.set(cls.browser, (browserMap.get(cls.browser) || 0) + 1);
+      if (cls.category === 'desktop_app' && cls.appVersion) {
+        let sSet = versionMap.get(cls.appVersion);
+        if (!sSet) {
+          sSet = new Set();
+          versionMap.set(cls.appVersion, sSet);
+        }
+        sSet.add(uid);
+      }
+
+      const rawTs = s.lastActiveAt || s.lastUsedAt || s.updatedAt || s.createdAt;
+      const tsMs = rawTs ? new Date(rawTs).getTime() : 0;
+      if (tsMs > 0) {
+        const dt = new Date(tsMs);
+        if (dt >= sinceDate) {
+          heatmap[dt.getUTCDay()][dt.getUTCHours()] += 1;
+          hourTotals[dt.getUTCHours()] += 1;
+        }
+      }
+
+      let ua = userAggMap.get(uid);
+      if (!ua) {
+        ua = {
+          lastActiveMs: tsMs,
+          primary: cls,
+          sessionCount: 1,
+          categories: new Set([cls.category]),
+          categoryOsPairs: new Map([[`${cls.category}:${cls.os}`, { category: cls.category, os: cls.os }]]),
+        };
+        userAggMap.set(uid, ua);
+      } else {
+        ua.sessionCount += 1;
+        ua.categories.add(cls.category);
+        ua.categoryOsPairs.set(`${cls.category}:${cls.os}`, { category: cls.category, os: cls.os });
+        if (tsMs >= ua.lastActiveMs) {
+          ua.lastActiveMs = tsMs;
+          ua.primary = cls;
+        }
+      }
+    }
+
+    // Deduplicate category count per user for reachUsers so category % = % of active users using that platform
+    const uniqueUsersWithSessions = userAggMap.size;
+    const reachCatUsers = new Map<PlatformCategoryId, Set<string>>();
+    const reachOsUsers = new Map<string, Set<string>>();
+    for (const [uid, ua] of userAggMap.entries()) {
+      for (const pair of ua.categoryOsPairs.values()) {
+        if (!reachCatUsers.has(pair.category)) reachCatUsers.set(pair.category, new Set());
+        reachCatUsers.get(pair.category)!.add(uid);
+        const key = `${pair.category}:${pair.os}`;
+        if (!reachOsUsers.has(key)) reachOsUsers.set(key, new Set());
+        reachOsUsers.get(key)!.add(uid);
+      }
+    }
+    const reachBucket = {
+      total: uniqueUsersWithSessions,
+      categories: Array.from(reachCatUsers.entries())
+        .map(([id, userSet]) => {
+          const catCount = userSet.size;
+          const children = Array.from(reachOsUsers.entries())
+            .filter(([k]) => k.startsWith(`${id}:`))
+            .map(([k, s]) => ({
+              os: k.slice(id.length + 1),
+              count: s.size,
+              pctOfTotal: uniqueUsersWithSessions > 0 ? Number(((s.size / uniqueUsersWithSessions) * 100).toFixed(1)) : 0,
+              pctOfCategory: catCount > 0 ? Number(((s.size / catCount) * 100).toFixed(1)) : 0,
+            }))
+            .sort((a, b) => b.count - a.count);
+          return {
+            id,
+            label: CATEGORY_LABELS[id],
+            count: catCount,
+            pct: uniqueUsersWithSessions > 0 ? Number(((catCount / uniqueUsersWithSessions) * 100).toFixed(1)) : 0,
+            children,
+          };
+        })
+        .sort((a, b) => b.count - a.count),
+    };
+
+    const primaryEntries: Array<{ category: PlatformCategoryId; os: string }> = [];
+    const deviceDistMap = new Map<number, number>();
+    let singleDeviceUsers = 0;
+    let multiDeviceUsers = 0;
+
+    for (const ua of userAggMap.values()) {
+      primaryEntries.push({ category: ua.primary.category, os: ua.primary.os });
+      const n = ua.categories.size;
+      deviceDistMap.set(n, (deviceDistMap.get(n) || 0) + 1);
+      if (n > 1) multiDeviceUsers += 1;
+      else singleDeviceUsers += 1;
+    }
+
+    const nowMs = now.getTime();
+    const presence = {
+      online5m: 0,
+      active1h: 0,
+      active24h: 0,
+      active7d: 0,
+      dormant: 0,
+      neverSeen: 0,
+      totalUsers: profiles.length,
+    };
+
+    const userRows = profiles
+      .map((p) => {
+        const ua = userAggMap.get(p.userId);
+        const lastMs = ua?.lastActiveMs || 0;
+        const diffMin = lastMs > 0 ? (nowMs - lastMs) / 60_000 : Infinity;
+        let status: 'online' | 'active_1h' | 'active_24h' | 'active_7d' | 'dormant' | 'never';
+        if (diffMin <= 5) {
+          status = 'online';
+          presence.online5m += 1;
+        } else if (diffMin <= 60) {
+          status = 'active_1h';
+          presence.active1h += 1;
+        } else if (diffMin <= 60 * 24) {
+          status = 'active_24h';
+          presence.active24h += 1;
+        } else if (diffMin <= 60 * 24 * 7) {
+          status = 'active_7d';
+          presence.active7d += 1;
+        } else if (lastMs > 0) {
+          status = 'dormant';
+          presence.dormant += 1;
+        } else {
+          status = 'never';
+          presence.neverSeen += 1;
+        }
+
+        return {
+          userId: p.userId,
+          username: p.username,
+          name: p.name ?? null,
+          avatarUrl: resolveMediaUrl(p.avatarKey),
+          verified: Boolean(p.verified),
+          isBanned: Boolean(p.isBanned),
+          lastActiveAt: lastMs > 0 ? new Date(lastMs).toISOString() : null,
+          status,
+          primaryCategory: ua?.primary.category ?? null,
+          primaryCategoryLabel: ua?.primary.categoryLabel ?? null,
+          primaryOs: ua?.primary.os ?? null,
+          primaryBrowser: ua?.primary.browser ?? null,
+          appVersion: ua?.primary.appVersion ?? null,
+          sessionCount: ua?.sessionCount ?? 0,
+          deviceCategories: ua ? Array.from(ua.categories) : [],
+          createdAt: toIso(p.createdAt),
+        };
+      })
+      .sort((a, b) => {
+        const ta = a.lastActiveAt ? new Date(a.lastActiveAt).getTime() : 0;
+        const tb = b.lastActiveAt ? new Date(b.lastActiveAt).getTime() : 0;
+        return tb - ta;
+      });
+
+    const totalSessions = sessionEntries.length;
+    const browsers = Array.from(browserMap.entries())
+      .map(([name, count]) => ({
+        name,
+        count,
+        pct: totalSessions > 0 ? Number(((count / totalSessions) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 10);
+
+    const totalDesktopVerUsers = Array.from(versionMap.values()).reduce((a, s) => a + s.size, 0);
+    const desktopVersions = Array.from(versionMap.entries())
+      .map(([version, set]) => ({
+        version,
+        users: set.size,
+        pct: totalDesktopVerUsers > 0 ? Number(((set.size / totalDesktopVerUsers) * 100).toFixed(1)) : 0,
+      }))
+      .sort((a, b) => b.users - a.users);
+
+    const peakHours = hourTotals
+      .map((count, hour) => ({ hour, label: `${String(hour).padStart(2, '0')}:00 UTC`, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 3);
+
+    return reply.send({
+      days,
+      chat: {
+        series: chatSeries,
+        summary: {
+          totalMessages,
+          todayMessages,
+          avgDailyMessages: activeChatDays.length > 0 ? Math.round(totalMessages / activeChatDays.length) : 0,
+          peakDay: peakDayObj?.messagesSent > 0 ? { date: peakDayObj.date, messages: peakDayObj.messagesSent } : null,
+          totalCalls,
+          totalCallMinutes,
+          avgStickinessPct,
+          latestDau: latestStatsDay?.dau ?? 0,
+          latestWau: latestStatsDay?.wau ?? 0,
+          latestMau: latestStatsDay?.mau ?? 0,
+        },
+      },
+      platformShare: {
+        primaryUsers: buildShareBucket(primaryEntries),
+        reachUsers: reachBucket,
+        sessions: buildShareBucket(sessionEntries),
+      },
+      browsers,
+      desktopVersions,
+      multiDevice: {
+        singleDeviceUsers,
+        multiDeviceUsers,
+        multiDevicePct:
+          singleDeviceUsers + multiDeviceUsers > 0
+            ? Math.round((multiDeviceUsers / (singleDeviceUsers + multiDeviceUsers)) * 100)
+            : 0,
+        distribution: Array.from(deviceDistMap.entries())
+          .map(([devices, users]) => ({ devices, users }))
+          .sort((a, b) => a.devices - b.devices),
+      },
+      activityHeatmap: heatmap,
+      peakHours,
+      presence,
+      users: userRows,
+      checkedAt: new Date().toISOString(),
+    });
+  });
 };
