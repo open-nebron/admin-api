@@ -449,7 +449,7 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
       return reply.status(404).send({ error: { code: 'not_found', message: 'Space not found' } });
     }
 
-    const [owner, channels, categories, rolesCount, invites, botInstalls, signupsViaSpace, bansCount] =
+    const [owner, channels, categories, rolesCount, invites, botInstalls, signupsViaSpace, bansCount, spaceDailyStats, spaceAuditLogs] =
       await Promise.all([
         space.ownerId
           ? core.collection('profiles').findOne({ userId: space.ownerId }, { projection: { userId: 1, username: 1, name: 1, avatarKey: 1, verified: 1 } }).catch(() => null)
@@ -467,6 +467,8 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
           .toArray()
           .catch(() => []),
         spaces.collection('bans').countDocuments({ spaceId: { $in: [spaceId, oid] } }).catch(() => 0),
+        spaces.collection('space_daily_stats').find({ spaceId: { $in: [spaceId, oid] } }).sort({ date: -1 }).limit(30).toArray().catch(() => []),
+        spaces.collection('space_audit_log').find({ spaceId: { $in: [spaceId, oid] } }).sort({ createdAt: -1 }).limit(20).toArray().catch(() => []),
       ]);
 
     const botIds = botInstalls
@@ -503,13 +505,37 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
         : null,
       stats: {
         channels: channels.length,
-        textChannels: channels.filter((c) => c.type === 'text' || !c.type).length,
-        voiceChannels: channels.filter((c) => c.type === 'voice').length,
+        textChannels: channels.filter((c) => {
+          const k = String(c.kind || c.type || 'text');
+          return k === 'text' || k === 'announcement' || k === 'forum';
+        }).length,
+        voiceChannels: channels.filter((c) => String(c.kind || c.type) === 'voice').length,
         categories,
         roles: rolesCount,
         bans: bansCount,
         signupsViaSpace: signupsViaSpace.length,
+        voiceMinutes30d: Number(spaceDailyStats.reduce((a, d) => a + Number(d.voiceMinutes || 0), 0).toFixed(1)),
+        messages30d: spaceDailyStats.reduce((a, d) => a + Number(d.messages?.total || 0), 0),
+        joins30d: spaceDailyStats.reduce((a, d) => a + Number(d.joins || 0), 0),
+        leaves30d: spaceDailyStats.reduce((a, d) => a + Number(d.leaves || 0), 0),
+        reactions30d: spaceDailyStats.reduce((a, d) => a + Number(d.reactions || 0), 0),
       },
+      dailyStats: [...spaceDailyStats].reverse().map((d) => ({
+        date: String(d.date),
+        label: String(d.date).slice(5),
+        voiceMinutes: Number(Number(d.voiceMinutes || 0).toFixed(1)),
+        messages: Number(d.messages?.total || 0),
+        activeMembers: Number(d.members?.active || 0),
+        joins: Number(d.joins || 0),
+        leaves: Number(d.leaves || 0),
+      })),
+      recentAuditLogs: spaceAuditLogs.map((a) => ({
+        id: a._id.toString(),
+        action: String(a.action || ''),
+        actorId: a.actorId ?? null,
+        targetId: a.targetId ?? null,
+        createdAt: toIso(a.createdAt),
+      })),
       invites: invites.map((inv) => ({
         code: inv.code,
         creatorId: inv.creatorId ?? inv.createdBy ?? null,
@@ -1825,6 +1851,379 @@ export const adminAdvancedRoutes: FastifyPluginAsync = async (app) => {
       presence,
       users: userRows,
       checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // 14. SPACES ANALYTICS, VOICE MINUTES & SPACE AUDIT LOG
+  app.get<{ Querystring: { days?: string } }>('/admin/spaces/analytics', async (request, reply) => {
+    const days = Math.min(90, Math.max(7, Number(request.query?.days || 30)));
+    const { spaces } = getDbs();
+
+    const dateKeys: string[] = [];
+    const now = new Date();
+    for (let i = days - 1; i >= 0; i--) {
+      dateKeys.push(new Date(now.getTime() - i * 86400_000).toISOString().slice(0, 10));
+    }
+
+    const [dailyDocs, spaceDocs, channelDocs, auditDocs] = await Promise.all([
+      spaces
+        .collection('space_daily_stats')
+        .find({ date: { $gte: dateKeys[0] } })
+        .sort({ date: 1 })
+        .toArray()
+        .catch(() => []),
+      spaces
+        .collection('spaces')
+        .find({}, { projection: { name: 1, iconKey: 1, verified: 1, memberCount: 1, visibility: 1, category: 1 } })
+        .toArray()
+        .catch(() => []),
+      spaces
+        .collection('channels')
+        .find({}, { projection: { name: 1, kind: 1, type: 1, spaceId: 1 } })
+        .toArray()
+        .catch(() => []),
+      spaces
+        .collection('space_audit_log')
+        .find({})
+        .sort({ createdAt: -1 })
+        .limit(40)
+        .toArray()
+        .catch(() => []),
+    ]);
+
+    const spaceMap = new Map(spaceDocs.map((s) => [s._id.toString(), s]));
+    const channelMap = new Map(channelDocs.map((c) => [c._id.toString(), c]));
+
+    const channelKindCounts: Record<string, number> = { text: 0, voice: 0, announcement: 0, forum: 0 };
+    for (const c of channelDocs) {
+      const k = String(c.kind || c.type || 'text');
+      channelKindCounts[k] = (channelKindCounts[k] || 0) + 1;
+    }
+
+    const dateAgg = new Map(
+      dateKeys.map((date) => [
+        date,
+        { date, label: date.slice(5), voiceMinutes: 0, messages: 0, joins: 0, leaves: 0, activeMembers: 0, reactions: 0 },
+      ])
+    );
+
+    const perSpaceAgg = new Map<
+      string,
+      {
+        spaceId: string;
+        voiceMinutes: number;
+        messagesTotal: number;
+        joins: number;
+        leaves: number;
+        reactions: number;
+        peakActiveMembers: number;
+        hourlyActive: number[];
+      }
+    >();
+
+    const perChannelAgg = new Map<string, { channelId: string; spaceId: string; count: number; uniqueAuthorsMax: number }>();
+
+    for (const d of dailyDocs) {
+      const dateStr = String(d.date || '');
+      const sid = String(d.spaceId || '');
+      const vm = Number(d.voiceMinutes || 0);
+      const msgs = Number(d.messages?.total || 0);
+      const joins = Number(d.joins || 0);
+      const leaves = Number(d.leaves || 0);
+      const active = Number(d.members?.active || 0);
+      const reacts = Number(d.reactions || 0);
+
+      const dRow = dateAgg.get(dateStr);
+      if (dRow) {
+        dRow.voiceMinutes = Number((dRow.voiceMinutes + vm).toFixed(1));
+        dRow.messages += msgs;
+        dRow.joins += joins;
+        dRow.leaves += leaves;
+        dRow.activeMembers += active;
+        dRow.reactions += reacts;
+      }
+
+      if (sid) {
+        let sRow = perSpaceAgg.get(sid);
+        if (!sRow) {
+          sRow = {
+            spaceId: sid,
+            voiceMinutes: 0,
+            messagesTotal: 0,
+            joins: 0,
+            leaves: 0,
+            reactions: 0,
+            peakActiveMembers: 0,
+            hourlyActive: Array(24).fill(0),
+          };
+          perSpaceAgg.set(sid, sRow);
+        }
+        sRow.voiceMinutes = Number((sRow.voiceMinutes + vm).toFixed(1));
+        sRow.messagesTotal += msgs;
+        sRow.joins += joins;
+        sRow.leaves += leaves;
+        sRow.reactions += reacts;
+        if (active > sRow.peakActiveMembers) sRow.peakActiveMembers = active;
+        if (Array.isArray(d.hourlyActive)) {
+          for (let h = 0; h < 24; h++) {
+            sRow.hourlyActive[h] += Number(d.hourlyActive[h] || 0);
+          }
+        }
+      }
+
+      if (Array.isArray(d.messages?.perChannel)) {
+        for (const pc of d.messages.perChannel) {
+          const cid = String(pc.channelId || '');
+          if (!cid) continue;
+          const prev = perChannelAgg.get(cid);
+          if (!prev) {
+            perChannelAgg.set(cid, {
+              channelId: cid,
+              spaceId: sid,
+              count: Number(pc.count || 0),
+              uniqueAuthorsMax: Number(pc.uniqueAuthors || 0),
+            });
+          } else {
+            prev.count += Number(pc.count || 0);
+            prev.uniqueAuthorsMax = Math.max(prev.uniqueAuthorsMax, Number(pc.uniqueAuthors || 0));
+          }
+        }
+      }
+    }
+
+    const leaderboard = spaceDocs
+      .map((s) => {
+        const sid = s._id.toString();
+        const agg = perSpaceAgg.get(sid);
+        return {
+          spaceId: sid,
+          name: String(s.name || 'Unnamed'),
+          iconUrl: resolveMediaUrl(s.iconKey),
+          verified: Boolean(s.verified),
+          visibility: String(s.visibility || 'unlisted'),
+          category: s.category ?? null,
+          memberCount: Number(s.memberCount || 0),
+          voiceMinutes: agg?.voiceMinutes ?? 0,
+          messagesTotal: agg?.messagesTotal ?? 0,
+          joins: agg?.joins ?? 0,
+          leaves: agg?.leaves ?? 0,
+          netJoins: (agg?.joins ?? 0) - (agg?.leaves ?? 0),
+          reactions: agg?.reactions ?? 0,
+          peakActiveMembers: agg?.peakActiveMembers ?? 0,
+        };
+      })
+      .sort((a, b) => b.voiceMinutes - a.voiceMinutes || b.messagesTotal - a.messagesTotal || b.memberCount - a.memberCount);
+
+    const topChannels = Array.from(perChannelAgg.values())
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 15)
+      .map((pc) => {
+        const ch = channelMap.get(pc.channelId);
+        const sp = spaceMap.get(pc.spaceId || String(ch?.spaceId || ''));
+        return {
+          channelId: pc.channelId,
+          channelName: ch ? String(ch.name || 'unknown') : pc.channelId.slice(0, 8),
+          kind: String(ch?.kind || ch?.type || 'text'),
+          spaceId: sp ? sp._id.toString() : pc.spaceId,
+          spaceName: sp ? String(sp.name || 'Unknown Space') : 'Unknown Space',
+          messages: pc.count,
+          uniqueAuthorsMax: pc.uniqueAuthorsMax,
+        };
+      });
+
+    const dailySeries = Array.from(dateAgg.values());
+    const totals = {
+      spaces: spaceDocs.length,
+      voiceMinutes: Number(dailySeries.reduce((a, d) => a + d.voiceMinutes, 0).toFixed(1)),
+      messages: dailySeries.reduce((a, d) => a + d.messages, 0),
+      joins: dailySeries.reduce((a, d) => a + d.joins, 0),
+      leaves: dailySeries.reduce((a, d) => a + d.leaves, 0),
+      reactions: dailySeries.reduce((a, d) => a + d.reactions, 0),
+      channels: channelDocs.length,
+      voiceChannels: channelKindCounts.voice || 0,
+      textChannels: channelKindCounts.text || 0,
+      announcementChannels: channelKindCounts.announcement || 0,
+      forumChannels: channelKindCounts.forum || 0,
+    };
+
+    return reply.send({
+      days,
+      totals,
+      dailySeries,
+      leaderboard,
+      topChannels,
+      recentAuditLogs: auditDocs.map((a) => {
+        const sp = spaceMap.get(String(a.spaceId || ''));
+        return {
+          id: a._id.toString(),
+          spaceId: String(a.spaceId || ''),
+          spaceName: sp ? String(sp.name || 'Space') : String(a.spaceId || '').slice(0, 8),
+          action: String(a.action || ''),
+          actorId: a.actorId ?? null,
+          targetId: a.targetId ?? null,
+          createdAt: toIso(a.createdAt),
+        };
+      }),
+    });
+  });
+
+  // 15. MEDIA STORAGE, SOCIAL GRAPH, STICKER PACKS & VERIFICATION REQUESTS
+  app.get('/admin/social-media-stats', async (_request, reply) => {
+    const { core } = getDbs();
+    const [
+      mediaByType,
+      topStorageUsers,
+      recentMedia,
+      profileVisitsCount,
+      topVisitedAgg,
+      followsCount,
+      unfollowsCount,
+      sharesByType,
+      stickerPacks,
+      verificationRequests,
+    ] = await Promise.all([
+      core
+        .collection('user_media_library')
+        .aggregate([
+          {
+            $group: {
+              _id: { $ifNull: ['$mediaType', 'other'] },
+              count: { $sum: 1 },
+              totalBytes: { $sum: { $ifNull: ['$fileSize', 0] } },
+            },
+          },
+          { $sort: { totalBytes: -1 } },
+        ])
+        .toArray()
+        .catch(() => []),
+      core
+        .collection('user_media_library')
+        .aggregate([
+          {
+            $group: {
+              _id: '$userId',
+              count: { $sum: 1 },
+              totalBytes: { $sum: { $ifNull: ['$fileSize', 0] } },
+            },
+          },
+          { $sort: { totalBytes: -1 } },
+          { $limit: 10 },
+        ])
+        .toArray()
+        .catch(() => []),
+      core
+        .collection('user_media_library')
+        .find({}, { projection: { fileKey: 1, userId: 1, fileSize: 1, mediaType: 1, mimeType: 1, createdAt: 1 } })
+        .sort({ createdAt: -1 })
+        .limit(15)
+        .toArray()
+        .catch(() => []),
+      core.collection('profile_visits').countDocuments({}).catch(() => 0),
+      core
+        .collection('profile_visits')
+        .aggregate([
+          { $group: { _id: '$visitedUserId', visits: { $sum: 1 }, visitors: { $addToSet: '$visitorId' } } },
+          { $project: { visits: 1, uniqueVisitors: { $size: '$visitors' } } },
+          { $sort: { visits: -1 } },
+          { $limit: 10 },
+        ])
+        .toArray()
+        .catch(() => []),
+      core.collection('follows').countDocuments({}).catch(() => 0),
+      core.collection('unfollow_events').countDocuments({}).catch(() => 0),
+      core
+        .collection('share_events')
+        .aggregate([{ $group: { _id: { $ifNull: ['$contentType', 'other'] }, count: { $sum: 1 } } }, { $sort: { count: -1 } }])
+        .toArray()
+        .catch(() => []),
+      core.collection('sticker_packs').find({}).sort({ installCount: -1, usageCount: -1 }).limit(30).toArray().catch(() => []),
+      core.collection('verification_requests').find({}).sort({ createdAt: -1 }).limit(30).toArray().catch(() => []),
+    ]);
+
+    const uids = new Set<string>();
+    for (const u of topStorageUsers) if (u._id) uids.add(String(u._id));
+    for (const v of topVisitedAgg) if (v._id) uids.add(String(v._id));
+    for (const m of recentMedia) if (m.userId) uids.add(String(m.userId));
+    const pDocs =
+      uids.size > 0
+        ? await core
+            .collection('profiles')
+            .find({ userId: { $in: Array.from(uids) } }, { projection: { userId: 1, username: 1, name: 1, avatarKey: 1, verified: 1 } })
+            .toArray()
+            .catch(() => [])
+        : [];
+    const pMap = new Map(pDocs.map((p) => [p.userId, p]));
+    const fmtUser = (id?: string) => {
+      const uid = String(id || '');
+      const p = pMap.get(uid);
+      return {
+        userId: uid,
+        username: p?.username ?? uid.slice(0, 8),
+        name: p?.name ?? null,
+        avatarUrl: resolveMediaUrl(p?.avatarKey),
+        verified: Boolean(p?.verified),
+      };
+    };
+
+    const totalMediaFiles = mediaByType.reduce((a, m) => a + Number(m.count || 0), 0);
+    const totalMediaBytes = mediaByType.reduce((a, m) => a + Number(m.totalBytes || 0), 0);
+    const totalShares = sharesByType.reduce((a, s) => a + Number(s.count || 0), 0);
+
+    return reply.send({
+      storage: {
+        totalFiles: totalMediaFiles,
+        totalMb: Number((totalMediaBytes / (1024 * 1024)).toFixed(2)),
+        byType: mediaByType.map((m) => ({
+          type: String(m._id),
+          count: Number(m.count || 0),
+          mb: Number((Number(m.totalBytes || 0) / (1024 * 1024)).toFixed(2)),
+        })),
+        topUsers: topStorageUsers.map((u) => ({
+          ...fmtUser(u._id),
+          files: Number(u.count || 0),
+          mb: Number((Number(u.totalBytes || 0) / (1024 * 1024)).toFixed(2)),
+        })),
+        recent: recentMedia.map((m) => ({
+          id: m._id.toString(),
+          user: fmtUser(m.userId),
+          mediaType: String(m.mediaType || 'file'),
+          mimeType: String(m.mimeType || ''),
+          mb: Number((Number(m.fileSize || 0) / (1024 * 1024)).toFixed(2)),
+          url: resolveMediaUrl(m.fileKey),
+          createdAt: toIso(m.createdAt),
+        })),
+      },
+      social: {
+        profileVisits: profileVisitsCount,
+        follows: followsCount,
+        unfollows: unfollowsCount,
+        netFollows: followsCount - unfollowsCount,
+        totalShares,
+        sharesByType: sharesByType.map((s) => ({ type: String(s._id), count: Number(s.count || 0) })),
+        topVisited: topVisitedAgg.map((v) => ({
+          ...fmtUser(v._id),
+          visits: Number(v.visits || 0),
+          uniqueVisitors: Number(v.uniqueVisitors || 0),
+        })),
+      },
+      stickerPacks: stickerPacks.map((s) => ({
+        id: s._id.toString(),
+        name: String(s.name || 'Pack'),
+        description: s.description ?? null,
+        isPublic: Boolean(s.isPublic),
+        installCount: Number(s.installCount || 0),
+        usageCount: Number(s.usageCount || 0),
+        shareCode: s.shareCode ?? null,
+        coverUrl: resolveMediaUrl(s.coverStickerUrl || s.coverStickerKey),
+        createdAt: toIso(s.createdAt),
+      })),
+      verificationRequests: verificationRequests.map((v) => ({
+        id: v._id.toString(),
+        userId: String(v.userId || ''),
+        status: String(v.status || 'pending'),
+        reason: v.reason ?? null,
+        createdAt: toIso(v.createdAt),
+      })),
     });
   });
 };
