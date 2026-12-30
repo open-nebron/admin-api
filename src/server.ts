@@ -5,6 +5,7 @@ import { config } from './config.js';
 import { connectDbs } from './db.js';
 import { authRoutes } from './routes/auth.js';
 import { adminRoutes } from './routes/admin.js';
+import { adminAdvancedRoutes, publicAnnouncementsRoutes } from './routes/admin-advanced.js';
 import {
   PLATFORM_CONFIG_REDIS_KEY,
   compareSemver,
@@ -640,6 +641,8 @@ async function main() {
 
   await app.register(authRoutes);
   await app.register(adminRoutes);
+  await app.register(publicAnnouncementsRoutes);
+  await app.register(adminAdvancedRoutes);
 
   await app.listen({ port: config.port, host: '0.0.0.0' });
   app.log.info(`nebron-admin-api listening on :${config.port}`);
