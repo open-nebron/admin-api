@@ -469,7 +469,7 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
   app.get<{ Querystring: { q?: string; filter?: string; page?: string; limit?: string } }>(
     '/admin/users',
     async (request, reply) => {
-      const { core } = getDbs();
+      const { core, spaces } = getDbs();
       const q = (request.query?.q || '').trim();
       const filter = request.query?.filter || 'all';
       const page = Math.max(1, Number(request.query?.page || 1));
@@ -478,14 +478,14 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
       const mongoFilter: Record<string, unknown> = {};
       if (q) {
         const re = new RegExp(escapeRegex(q), 'i');
-        mongoFilter.$or = [{ username: re }, { name: re }, { userId: re }];
+        mongoFilter.$or = [{ username: re }, { name: re }, { userId: re }, { signupPlatform: re }, { signupSpaceName: re }, { signupInviteCode: re }];
       }
       if (filter === 'verified') mongoFilter.verified = true;
       else if (filter === 'banned') mongoFilter.isBanned = true;
       else if (filter === 'private') mongoFilter.isPrivate = true;
       else if (filter === 'admin') mongoFilter.isAdmin = true;
 
-      const [docs, total] = await Promise.all([
+      const [docs, total, byPlatformAgg, bySpaceAgg] = await Promise.all([
         core
           .collection('profiles')
           .find(mongoFilter)
@@ -494,7 +494,64 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           .limit(limit)
           .toArray(),
         core.collection('profiles').countDocuments(mongoFilter),
+        core
+          .collection('profiles')
+          .aggregate([
+            {
+              $group: {
+                _id: { $ifNull: ['$signupPlatform', 'unknown'] },
+                count: { $sum: 1 },
+              },
+            },
+            { $sort: { count: -1 } },
+            { $limit: 12 },
+          ])
+          .toArray()
+          .catch(() => []),
+        core
+          .collection('profiles')
+          .aggregate([
+            { $match: { signupSpaceId: { $type: 'string', $ne: '' } } },
+            {
+              $group: {
+                _id: '$signupSpaceId',
+                spaceName: { $first: '$signupSpaceName' },
+                count: { $sum: 1 },
+              },
+            },
+            { $sort: { count: -1 } },
+            { $limit: 12 },
+          ])
+          .toArray()
+          .catch(() => []),
       ]);
+
+      // Resolve any missing space names from spaces collection
+      const missingSpaceIds = new Set<string>();
+      for (const u of docs) {
+        if (u.signupSpaceId && !u.signupSpaceName && ObjectId.isValid(String(u.signupSpaceId))) {
+          missingSpaceIds.add(String(u.signupSpaceId));
+        }
+      }
+      for (const s of bySpaceAgg) {
+        if (s._id && !s.spaceName && ObjectId.isValid(String(s._id))) {
+          missingSpaceIds.add(String(s._id));
+        }
+      }
+      const spaceNameById = new Map<string, string>();
+      if (missingSpaceIds.size > 0) {
+        const sDocs = await spaces
+          .collection('spaces')
+          .find(
+            { _id: { $in: Array.from(missingSpaceIds).map((id) => new ObjectId(id)) } },
+            { projection: { name: 1 } }
+          )
+          .toArray()
+          .catch(() => []);
+        for (const sd of sDocs) {
+          if (sd._id && sd.name) spaceNameById.set(sd._id.toString(), String(sd.name));
+        }
+      }
 
       return reply.send({
         users: docs.map((u) => ({
@@ -510,11 +567,28 @@ export const adminRoutes: FastifyPluginAsync = async (app) => {
           isAdmin: Boolean(u.isAdmin),
           followerCount: u.followerCount ?? 0,
           followingCount: u.followingCount ?? 0,
+          signupPlatform: u.signupPlatform ?? null,
+          signupReferrer: u.signupReferrer ?? null,
+          signupInviteCode: u.signupInviteCode ?? null,
+          signupSpaceId: u.signupSpaceId ?? null,
+          signupSpaceName:
+            u.signupSpaceName ?? (u.signupSpaceId ? spaceNameById.get(String(u.signupSpaceId)) ?? null : null),
           createdAt: toIso(u.createdAt),
         })),
         total,
         page,
         limit,
+        acquisitionSummary: {
+          byPlatform: byPlatformAgg.map((p) => ({
+            platform: String(p._id || 'unknown'),
+            count: Number(p.count || 0),
+          })),
+          bySpace: bySpaceAgg.map((s) => ({
+            spaceId: String(s._id),
+            spaceName: s.spaceName || spaceNameById.get(String(s._id)) || String(s._id),
+            count: Number(s.count || 0),
+          })),
+        },
       });
     }
   );
